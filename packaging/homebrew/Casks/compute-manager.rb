@@ -1,6 +1,6 @@
 cask "compute-manager" do
-  version "0.1.1"
-  sha256 "553d4eba35995253dca660bec59accc0ca307086c4faf383c3bfdfc7c882aebe"
+  version "0.1.2"
+  sha256 "489cfe97de4790cb976d476d7b2e4ad0fd0f0fccfd04da31af0be5c1800d821d"
 
   url "https://github.com/thielem/computemanager/releases/download/v#{version}/ComputeManager-#{version}.zip"
   name "Compute Manager"
