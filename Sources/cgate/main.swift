@@ -35,4 +35,19 @@ case .status:
         fail("compute gate: app not running", 1)
     }
     print(StatusCommand.render(s))
+case .slots(let n):
+    guard case .status(let cur)? = try? link.call(.status),
+          case .setGate(let s)? = try? link.call(.setGate(SetGateRequest(level: cur.level, slots: n))) else {
+        fail("compute gate: app not running", 1)
+    }
+    print(StatusCommand.render(s))
+case .fan(let mode):
+    do {
+        _ = try link.call(.setFan(mode))
+        print("fans \(mode.rawValue)")
+    } catch let e as WireError {
+        fail("compute gate: \(e.message.isEmpty ? e.code.rawValue : e.message) (app too old?)", 1)
+    } catch {
+        fail("compute gate: app not running", 1)
+    }
 }

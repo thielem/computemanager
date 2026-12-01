@@ -7,11 +7,15 @@ import Shared
 ///   cgate wait --ticket <id>
 ///   cgate hook            (reads Claude Code hook JSON on stdin)
 ///   cgate status
+///   cgate slots <n>
+///   cgate fan auto|performance|max
 enum Command: Equatable {
     case run(RunOptions)
     case wait(ticket: String)
     case hook
     case status
+    case slots(Int)
+    case fan(FanMode)
     case help
 }
 
@@ -34,6 +38,8 @@ enum CLI {
                cgate wait --ticket <id>
                cgate hook
                cgate status
+               cgate slots <n>
+               cgate fan auto|performance|max
         dur: 90s, 15m, 1h, 1h30m (bare number = minutes)
         --wait: when busy, wait for the slot and run (default: exit 75 with a ticket)
         exit code = last command of a pipeline: don't pipe into tail/head; redirect
@@ -54,6 +60,16 @@ enum CLI {
         case "hook", "status":
             guard rest.isEmpty else { throw UsageError(description: "\(sub) takes no arguments") }
             return sub == "hook" ? .hook : .status
+        case "slots":
+            guard rest.count == 1, let n = Int(rest[0]), n >= 0 else {
+                throw UsageError(description: "slots requires a number >= 0")
+            }
+            return .slots(n)
+        case "fan":
+            guard rest.count == 1, let m = FanMode(rawValue: rest[0]) else {
+                throw UsageError(description: "fan requires auto|performance|max")
+            }
+            return .fan(m)
         case "-h", "--help", "help": return .help
         default: throw UsageError(description: "unknown subcommand '\(sub)'")
         }

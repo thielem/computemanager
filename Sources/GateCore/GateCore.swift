@@ -107,6 +107,9 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
         case .cancelTicket(let r):
             mutate { $0.cancelTicket(r.ticket, now: $1) }
             return .success(.cancelTicket)
+        case .setFan:
+            // Fans live in the app (AppRuntime intercepts setFan before it gets here).
+            return .failure(.notImplemented("setFan"))
         case .setSettings(let g):
             return .success(.setSettings(mutate { m, now in
                 m.setSettings(g, now: now)

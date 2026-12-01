@@ -16,6 +16,7 @@ import Foundation
 // | `meeting`    | UI / debug  | —                      | `GateStatus` (gate → noMore; the APP also sets fans → auto via fand) |
 // | `killJob`    | UI / debug  | `KillJobRequest`       | `GateStatus` (hard stop for one job: notice + kill; reason userKill, exit 78; `soft: true` → notice only, lease stopRequested/userKill, process untouched; unknown job → invalidState) |
 // | `setSettings`| UI / debug  | `GateSettings`         | `GateStatus` (slots, default/cap max runtime, auto-wrap patterns) |
+// | `setFan`     | cgate fan   | `FanMode` (string)     | — (handled by the APP, which forwards to fand; GateService alone answers notImplemented) |
 //
 // The app hosts GateCore in-process; the UI calls the same ops in-process through
 // `GateService.handle(_:)` (no socket). Over the socket they are the cgate surface
@@ -193,6 +194,7 @@ public enum GateRequest: OpMessage {
     case killJob(KillJobRequest)
     case setSettings(GateSettings)
     case cancelTicket(CancelTicketRequest)
+    case setFan(FanMode)
 
     public static var version: Int { ProtocolVersion.gate }
 
@@ -209,12 +211,14 @@ public enum GateRequest: OpMessage {
         case .killJob: "killJob"
         case .setSettings: "setSettings"
         case .cancelTicket: "cancelTicket"
+        case .setFan: "setFan"
         }
     }
 
     public func encodeBody(into c: inout KeyedEncodingContainer<EnvelopeKey>) throws {
         switch self {
         case .acquire(let b): try c.encode(b, forKey: .body)
+        case .setFan(let b): try c.encode(b, forKey: .body)
         case .cancelTicket(let b): try c.encode(b, forKey: .body)
         case .killJob(let b): try c.encode(b, forKey: .body)
         case .setSettings(let b): try c.encode(b, forKey: .body)
@@ -240,6 +244,7 @@ public enum GateRequest: OpMessage {
         case "killJob": self = .killJob(try c.body(KillJobRequest.self))
         case "setSettings": self = .setSettings(try c.body(GateSettings.self))
         case "cancelTicket": self = .cancelTicket(try c.body(CancelTicketRequest.self))
+        case "setFan": self = .setFan(try c.body(FanMode.self))
         default: throw WireError(.unknownOp, op)
         }
     }
@@ -425,6 +430,7 @@ public enum GateReply: OpMessage {
     case killJob(GateStatus)
     case setSettings(GateStatus)
     case cancelTicket
+    case setFan
 
     public static var version: Int { ProtocolVersion.gate }
 
@@ -441,13 +447,14 @@ public enum GateReply: OpMessage {
         case .killJob: "killJob"
         case .setSettings: "setSettings"
         case .cancelTicket: "cancelTicket"
+        case .setFan: "setFan"
         }
     }
 
     public func encodeBody(into c: inout KeyedEncodingContainer<EnvelopeKey>) throws {
         switch self {
         case .acquire(let b): try c.encode(b, forKey: .body)
-        case .release, .cancelTicket: break
+        case .release, .cancelTicket, .setFan: break
         case .heartbeat(let b): try c.encode(b, forKey: .body)
         case .hookCheck(let b): try c.encode(b, forKey: .body)
         case .waitTicket(let b): try c.encode(b, forKey: .body)
@@ -469,6 +476,7 @@ public enum GateReply: OpMessage {
         case "killJob": self = .killJob(try c.body(GateStatus.self))
         case "setSettings": self = .setSettings(try c.body(GateStatus.self))
         case "cancelTicket": self = .cancelTicket
+        case "setFan": self = .setFan
         default: throw WireError(.unknownOp, op)
         }
     }

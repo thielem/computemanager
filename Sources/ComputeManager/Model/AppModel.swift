@@ -65,7 +65,14 @@ enum AppRuntime {
     static func launch() {
         let m = model
         if let service = backend {
-            let srv = service.makeServer()
+            // setFan (cgate fan) is the app's: forward to the fan view model; rest → GateService.
+            let srv = GateServer(path: Paths.gateSocket) { req, _ in
+                if case .setFan(let mode) = req {
+                    await MainActor.run { m.fan.select(mode) }
+                    return .success(.setFan)
+                }
+                return await service.handle(req)
+            }
             do {
                 try srv.start()
             } catch SocketError.alreadyRunning {

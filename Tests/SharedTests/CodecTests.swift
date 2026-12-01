@@ -24,6 +24,9 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         let c = Request(id: "3", GateRequest.cancelTicket(CancelTicketRequest(ticket: "t1")))
         #expect(try json(c) == #"{"body":{"ticket":"t1"},"id":"3","op":"cancelTicket","v":1}"#)
         #expect(try roundTrip(c).message == c.message)
+        let f = Request(id: "4", GateRequest.setFan(.max))
+        #expect(try json(f) == #"{"body":"max","id":"4","op":"setFan","v":1}"#)
+        #expect(try roundTrip(f).message == f.message)
     }
 
     @Test func responseWireShape() throws {

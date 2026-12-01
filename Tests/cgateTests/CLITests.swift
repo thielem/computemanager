@@ -24,12 +24,14 @@ import Shared
         #expect(try CLI.parse(["wait", "--ticket", "t2"]) == .wait(ticket: "t2"))
         #expect(try CLI.parse(["hook"]) == .hook)
         #expect(try CLI.parse(["status"]) == .status)
+        #expect(try CLI.parse(["slots", "4"]) == .slots(4))
+        #expect(try CLI.parse(["fan", "max"]) == .fan(.max))
     }
 
     @Test func usageErrors() {
         for args in [[], ["run", "make"], ["run", "--"], ["run", "--max", "x", "--", "a"],
                      ["run", "--bogus", "1", "--", "a"], ["wait"], ["status", "x"], ["frob"],
-                     ["run", "--max"]] {
+                     ["run", "--max"], ["slots"], ["slots", "-1"], ["fan", "turbo"]] {
             #expect(throws: UsageError.self, "\(args)") { try CLI.parse(args) }
         }
     }

@@ -66,6 +66,8 @@ The heavy-command patterns are editable in the app's settings. Matching details 
 | `cgate run [--wait] [--max <dur>] [--session <id>] [--ticket <id>] -- <cmd...>` | Run under the gate. One argument after `--` = shell line, several = argv. `dur`: `90s`, `15m`, `1h30m`, bare number = minutes |
 | `cgate wait --ticket <id>` | Block until the ticket's slot is ready (exit 0), then claim it with `cgate run --ticket <id> ...` |
 | `cgate status` | Slots, running jobs, queue |
+| `cgate slots <n>` | Set the slot count (e.g. over SSH on a headless Mac) |
+| `cgate fan auto\|performance\|max` | Set the fan mode (needs the app running) |
 | `cgate hook` | Claude Code hook entry point (reads hook JSON on stdin) |
 
 | Exit | Meaning |
