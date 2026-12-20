@@ -113,6 +113,43 @@ private func box(slots: Int = 1, level: GateLevel = .on, workerSlots: Int = 1) -
         #expect(s.leases.isEmpty && s.settings.workers.map(\.name) == ["w1"])
     }
 
+    @Test func lostJobsAreRemovedByTheApp() async {
+        let calls = Recorder<RemoteScript>()
+        let svc = GateService(settings: GateSettings(), level: .on, clock: { t0 }, isAlive: { _ in true }, pusher: .none,
+                              pollWindow: 0.1, autoTick: false, offload: { OffloadSettings(workers: [Worker(name: "w1")]) },
+                              runOnWorker: { _, s in calls.add(s); return calls.all.count == 6 }, workerRetry: 0.005)
+        for reason in [ReleaseReason.exited, .lost] {
+            guard case .success(.acquire(let r)) = await svc.handle(.acquire(wreq())), let id = job(r) else {
+                Issue.record("no lease"); return
+            }
+            _ = await svc.handle(.release(ReleaseRequest(jobId: id, exitCode: nil, reason: reason)))
+            if reason == .lost {
+                #expect(waitUntil { calls.all.count == 6 })
+                #expect(calls.all.allSatisfy { $0 == RemoteScripts.teardown(workspace: "p-00000001", job: id) })
+            }
+        }
+    }
+
+    /// `--wait` acquires again after a refusal or a failed preparation; the hook saw it once.
+    @Test func retriesKeepTheirSubagent() {
+        let b = box()
+        _ = b.m.hookCheck(HookCheckRequest(sessionId: "s1", toolName: "Bash", command: "cgate run --on w1 --wait -- make",
+                                           cwd: "/p/a", agentId: "A"), now: t0)
+        let other = job(b.acquire(wreq("p-00000009", session: "s2", pid: 7), now: t0))!
+        #expect(refused(b.acquire(wreq(), now: t0))?.retry == true)
+        b.release(other, now: t0 + 100)
+        let first = job(b.acquire(wreq(), now: t0 + 100))!
+        #expect(b.leases.map(\.agentId) == ["A"])
+        b.release(first, now: t0 + 1000)  // a long preparation that failed
+        let second = job(b.acquire(wreq(), now: t0 + 1005))!
+        #expect(b.leases.map(\.agentId) == ["A"])
+        b.release(second, now: t0 + 1005)
+        _ = b.acquire(wreq(pid: 101), now: t0 + 1006)  // another process
+        #expect(b.leases.map(\.agentId) == [nil])
+        b.m.advance(now: t0 + 5000)
+        #expect(b.m.workerCallers.isEmpty)
+    }
+
     @Test func unreadableSettings() async {
         struct Bad: Error {}
         let svc = GateService(settings: GateSettings(), level: .on, clock: { t0 }, isAlive: { _ in true }, pusher: .none,

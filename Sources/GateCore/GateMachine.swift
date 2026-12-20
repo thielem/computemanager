@@ -31,6 +31,15 @@ struct PendingAgent: Sendable, Equatable {
     var until: Date
 }
 
+/// The cgate process behind `run --on --wait`: it acquires again after a refusal or a failed
+/// preparation, but the hook saw its command only once.
+struct WorkerCaller: Sendable, Equatable {
+    var sessionId: String
+    var command: String
+    var agentId: String?
+    var until: Date
+}
+
 /// Messaging-socket push requested by the machine; performed by `GateService` outside its lock.
 /// `socket` nil → the service tries its session resolver.
 struct Push: Sendable, Equatable {
@@ -49,6 +58,8 @@ struct GateMachine: Sendable {
     static let attributionWindow: TimeInterval = 15
     /// A `cgate wait` counts as waiting this long after its poll ends (reconnect gap).
     static let waiterLinger: TimeInterval = 1
+    /// `run --on --wait` asks again every few seconds.
+    static let callerLinger: TimeInterval = 300
 
     var level: GateLevel
     var settings: GateSettings
@@ -72,6 +83,8 @@ struct GateMachine: Sendable {
     /// Pushes produced since the last drain.
     var outbox: [Push] = []
     var pendingAgents: [PendingAgent] = []
+    /// By cgate pid.
+    var workerCallers: [Int32: WorkerCaller] = [:]
     var nextTicket = 1
 
     init(settings: GateSettings, level: GateLevel) {
@@ -148,6 +161,7 @@ struct GateMachine: Sendable {
     mutating func promote(now: Date) {
         for h in held where now >= h.until { drop(ticket: h.ticketId) }
         pendingAgents.removeAll { now >= $0.until }
+        workerCallers = workerCallers.filter { now < $0.value.until }
         waitLinger = waitLinger.filter { $0.value > now }
         if effectiveSlots == 0 { held = [] }  // tickets keep their place
         while freeSlots > 0, let next = queuedTickets.first {
@@ -217,6 +231,14 @@ struct GateMachine: Sendable {
 
     /// `run --on`: a lease on a worker. No tickets: a full worker answers `workerUnavailable`.
     private mutating func acquireWorker(_ name: String, _ r: AcquireRequest, now: Date) -> AcquireResult {
+        var agent: String?
+        if let c = workerCallers[r.pid], c.sessionId == r.sessionId, c.command == r.command {
+            agent = c.agentId
+        } else {
+            agent = claimAgent(r, now: now)
+        }
+        workerCallers[r.pid] = WorkerCaller(sessionId: r.sessionId, command: r.command, agentId: agent,
+                                            until: now.addingTimeInterval(Self.callerLinger))
         guard offload.enabled else { return .workerUnavailable(reason: "offloading is switched off", retry: false) }
         guard let w = offload.workers.first(where: { $0.name == name }) else {
             let known = offload.workers.map(\.name).joined(separator: ", ")
@@ -237,7 +259,7 @@ struct GateMachine: Sendable {
         let max = effectiveMax(r.maxRuntimeSeconds)
         var lease = makeLease(r, id: UUID(), start: now, max: max)
         lease.phase = .preparing
-        lease.agentId = claimAgent(r, now: now)
+        lease.agentId = agent
         leases.append(lease)
         lastSeen[lease.jobId] = now
         return .workerGranted(jobId: lease.jobId, maxRuntimeSeconds: max,
@@ -245,6 +267,10 @@ struct GateMachine: Sendable {
     }
 
     mutating func release(_ jobId: UUID, now: Date) {
+        if let l = leases.first(where: { $0.jobId == jobId }), l.worker != nil {  // it may ask again
+            workerCallers[l.pid] = WorkerCaller(sessionId: l.sessionId, command: l.command, agentId: l.agentId,
+                                                until: now.addingTimeInterval(Self.callerLinger))
+        }
         leases.removeAll { $0.jobId == jobId }
         lastSeen[jobId] = nil
         notices.removeAll { $0.jobId == jobId }

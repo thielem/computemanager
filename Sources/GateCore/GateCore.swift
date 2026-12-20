@@ -115,7 +115,12 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
         case .acquire(let r):
             return .success(.acquire(mutate { $0.acquire(r, now: $1) }))
         case .release(let r):
-            mutate { $0.release(r.jobId, now: $1) }
+            let lease = mutate { m, now in
+                let l = m.leases.first { $0.jobId == r.jobId }
+                m.release(r.jobId, now: now)
+                return l
+            }
+            if r.reason == .lost, let lease { removeFromWorkers([lease]) }
             return .success(.release)
         case .heartbeat(let r):
             return .success(.heartbeat(mutate { $0.heartbeat(r, now: $1) }))
@@ -227,23 +232,25 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
         let stopped = Set(pids.filter { !dead.contains($0) && isStopped($0) })
         let gone = mutate { $0.reap(dead: dead, stopped: stopped, now: $1) }
         killGroups(gone.compactMap(\.pgid))
-        stopOnWorkers(gone)
+        removeFromWorkers(gone)
     }
 
-    /// Containers of reaped worker leases (their cgate is gone). Tries a few times; the watchdog
-    /// on the worker is the backstop.
-    private func stopOnWorkers(_ gone: [Lease]) {
+    /// Containers of worker leases that were reaped (cgate is gone) or released as lost. Keeps
+    /// trying for about 20 min; the watchdog on the worker is the backstop.
+    private func removeFromWorkers(_ gone: [Lease]) {
         let gone = gone.filter { $0.worker != nil }
         guard !gone.isEmpty, let workers = try? offload().workers else { return }
         for l in gone {
             guard let w = workers.first(where: { $0.name == l.worker }), let ws = l.workspace else { continue }
-            let script = RemoteScripts.teardown(workspace: ws, job: l.jobId)
-            workerQueue.async { [runOnWorker, workerRetry] in
-                for attempt in 0..<4 {
-                    if attempt > 0 { Thread.sleep(forTimeInterval: workerRetry) }
-                    if runOnWorker(w, script) { return }
-                }
-            }
+            tearDown(w, RemoteScripts.teardown(workspace: ws, job: l.jobId), attempt: 0)
+        }
+    }
+
+    private func tearDown(_ w: Worker, _ script: RemoteScript, attempt: Int) {
+        let delay = attempt == 0 ? 0 : min(workerRetry * pow(2, Double(attempt - 1)), workerRetry * 4)
+        workerQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !runOnWorker(w, script), attempt < 21 else { return }
+            tearDown(w, script, attempt: attempt + 1)
         }
     }
 

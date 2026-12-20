@@ -116,6 +116,9 @@ public enum ReleaseReason: String, Codable, Sendable {
     /// cgate itself got a signal (e.g. Ctrl-C) and forwarded it. cgate exits
     /// `CgateExit.interrupted` (130).
     case interrupted
+    /// Worker jobs: cgate could not confirm that everything of the run is gone from the worker.
+    /// The app keeps trying to remove it.
+    case lost
 }
 
 public struct ReleaseRequest: Codable, Sendable, Equatable {
