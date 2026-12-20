@@ -214,7 +214,7 @@ Hook mode: heavy unwrapped Bash → `permissionDecision: deny` with the `cgate r
 | tickets | FIFO [{id, session_id, issued_at}] (position/eta derived) |
 | held | [{ticket_id, until}] (one hold per free slot) |
 | pending_notices | [session_id: text] |
-| settings | patterns[], default_max (15 m), hard_cap (60 m) |
+| settings | patterns[], default_max (15 m), hard_cap (60 m), niceness (nil = off; 0–19, sent in `granted`, cgate execs the child via `nice -n`) |
 
 Persisted: settings + level/slots in `gate.json` (GateStore). Draft: offload settings separately in `offload.json` (§12.7). Leases in memory; cgate re-registers on app restart via heartbeat failure → `acquire` retry (no kill).
 

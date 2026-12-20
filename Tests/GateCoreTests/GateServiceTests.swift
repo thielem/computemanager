@@ -64,7 +64,7 @@ func spawnGroup(_ script: String) -> pid_t {
         let svc = makeService(clock: clock)
         let seen = Recorder<GateStatus>()
         svc.onChange = { seen.add($0) }
-        guard case .success(.acquire(.granted(let id, _))) = await svc.handle(.acquire(req("a"))) else {
+        guard case .success(.acquire(.granted(let id, _, _))) = await svc.handle(.acquire(req("a"))) else {
             Issue.record("not granted"); return
         }
         _ = await svc.handle(.heartbeat(JobHeartbeatRequest(jobId: id)))
@@ -91,7 +91,7 @@ func spawnGroup(_ script: String) -> pid_t {
     @Test func waitTicketLongPollReadyPendingExpired() async throws {
         let clock = FakeClock(t0)
         let svc = makeService(clock: clock)
-        guard case .success(.acquire(.granted(let id, _))) = await svc.handle(.acquire(req("a"))) else {
+        guard case .success(.acquire(.granted(let id, _, _))) = await svc.handle(.acquire(req("a"))) else {
             Issue.record(); return
         }
         guard case .success(.acquire(.busy(let t))) = await svc.handle(.acquire(req("b"))) else {

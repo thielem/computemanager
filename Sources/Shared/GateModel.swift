@@ -198,22 +198,27 @@ public struct GateSettings: Codable, Sendable, Equatable {
     public var ticketHoldSeconds: TimeInterval
     /// Walltime soft notice → hard kill delay.
     public var walltimeGraceSeconds: TimeInterval
+    /// "Reprioritize heavy jobs": `cgate run` starts the child via `nice -n <niceness>`
+    /// (`Defaults.nicenessRange`). nil = off (default): priority is left unchanged.
+    public var niceness: Int?
 
     public init(slots: Int = Defaults.slots,
                 patterns: [String] = Defaults.autoWrapPatterns,
                 defaultMaxRuntimeSeconds: TimeInterval = Defaults.defaultMaxRuntime,
                 maxRuntimeCapSeconds: TimeInterval = Defaults.maxRuntimeCap,
                 ticketHoldSeconds: TimeInterval = Defaults.ticketHold,
-                walltimeGraceSeconds: TimeInterval = Defaults.walltimeGrace) {
+                walltimeGraceSeconds: TimeInterval = Defaults.walltimeGrace,
+                niceness: Int? = nil) {
         self.slots = slots
         self.patterns = patterns
         self.defaultMaxRuntimeSeconds = defaultMaxRuntimeSeconds
         self.maxRuntimeCapSeconds = maxRuntimeCapSeconds
         self.ticketHoldSeconds = ticketHoldSeconds
         self.walltimeGraceSeconds = walltimeGraceSeconds
+        self.niceness = niceness
     }
 
-    /// Hold and grace are optional on the wire (older gate.json / peers lack them).
+    /// Hold, grace and niceness are optional on the wire (older gate.json / peers lack them).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         slots = try c.decode(Int.self, forKey: .slots)
@@ -223,6 +228,7 @@ public struct GateSettings: Codable, Sendable, Equatable {
         ticketHoldSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .ticketHoldSeconds) ?? Defaults.ticketHold
         walltimeGraceSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .walltimeGraceSeconds)
             ?? Defaults.walltimeGrace
+        niceness = try c.decodeIfPresent(Int.self, forKey: .niceness)
     }
 }
 

@@ -26,12 +26,17 @@ import Shared
         #expect(try CLI.parse(["status"]) == .status)
         #expect(try CLI.parse(["slots", "4"]) == .slots(4))
         #expect(try CLI.parse(["fan", "max"]) == .fan(.max))
+        #expect(try CLI.parse(["nice", "10"]) == .nice(10))
+        #expect(try CLI.parse(["nice", "19"]) == .nice(19))
+        #expect(try CLI.parse(["nice", "0"]) == .nice(0))
+        #expect(try CLI.parse(["nice", "off"]) == .nice(nil))
     }
 
     @Test func usageErrors() {
         for args in [[], ["run", "make"], ["run", "--"], ["run", "--max", "x", "--", "a"],
                      ["run", "--bogus", "1", "--", "a"], ["wait"], ["status", "x"], ["frob"],
-                     ["run", "--max"], ["slots"], ["slots", "-1"], ["fan", "turbo"]] {
+                     ["run", "--max"], ["slots"], ["slots", "-1"], ["fan", "turbo"],
+                     ["nice"], ["nice", "20"], ["nice", "-20"], ["nice", "-1"], ["nice", "x"], ["nice", "1", "2"]] {
             #expect(throws: UsageError.self, "\(args)") { try CLI.parse(args) }
         }
     }

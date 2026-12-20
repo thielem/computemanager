@@ -41,6 +41,15 @@ case .slots(let n):
         fail("compute gate: app not running", 1)
     }
     print(StatusCommand.render(s))
+case .nice(let n):
+    guard case .status(let cur)? = try? link.call(.status) else { fail("compute gate: app not running", 1) }
+    var settings = cur.settings
+    settings.niceness = n
+    guard case .status(let s)? = try? link.call(.setSettings(settings)) else {
+        fail("compute gate: app not running", 1)
+    }
+    guard s.settings.niceness == n else { fail("compute gate: app ignored the setting (app too old?)", 1) }
+    print(n.map { "heavy jobs run with nice \($0)" } ?? "heavy jobs run at normal priority")
 case .fan(let mode):
     do {
         _ = try link.call(.setFan(mode))

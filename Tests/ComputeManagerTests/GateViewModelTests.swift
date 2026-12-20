@@ -202,6 +202,12 @@ import Testing
     @Test func patternParsing() {
         #expect(SettingsView.parse(" make \n\npytest\nmake\n") == ["make", "pytest"])
     }
+
+    @Test func customNicenessParsing() {
+        #expect(SettingsView.parseNiceness("0") == 0)
+        #expect(SettingsView.parseNiceness(" 19 ") == 19)
+        for bad in ["", "20", "-1", "-20", "abc", "5.5"] { #expect(SettingsView.parseNiceness(bad) == nil, "\(bad)") }
+    }
 }
 
 @Suite struct MenuBarIconTests {

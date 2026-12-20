@@ -255,7 +255,8 @@ public enum GateRequest: OpMessage {
 /// Result of `acquire`.
 public enum AcquireResult: Codable, Sendable, Equatable {
     /// Slot granted. `maxRuntimeSeconds` is the effective (defaulted + capped) value.
-    case granted(jobId: UUID, maxRuntimeSeconds: TimeInterval)
+    /// `niceness`: start the child via `nice -n` (settings `niceness`); nil/absent = unchanged.
+    case granted(jobId: UUID, maxRuntimeSeconds: TimeInterval, niceness: Int? = nil)
     /// No slot: ticket issued (or the existing ticket of this (session, cwd)); also the answer
     /// to `run --ticket` whose ticket is still queued (current position/ETA, ticket kept).
     /// cgate exits 75. Never returned for `reattach`.
@@ -265,14 +266,15 @@ public enum AcquireResult: Codable, Sendable, Equatable {
     /// The claimed ticket is unknown or expired. cgate exits 79.
     case ticketExpired(ticket: String)
 
-    private enum K: String, CodingKey { case jobId, maxRuntimeSeconds, message, ticket }
+    private enum K: String, CodingKey { case jobId, maxRuntimeSeconds, niceness, message, ticket }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
         switch try decoder.decodeKind() {
         case "granted":
             self = .granted(jobId: try c.decode(UUID.self, forKey: .jobId),
-                            maxRuntimeSeconds: try c.decode(TimeInterval.self, forKey: .maxRuntimeSeconds))
+                            maxRuntimeSeconds: try c.decode(TimeInterval.self, forKey: .maxRuntimeSeconds),
+                            niceness: try c.decodeIfPresent(Int.self, forKey: .niceness))
         case "busy": self = .busy(try TicketInfo(from: decoder))
         case "off": self = .off(message: try c.decode(String.self, forKey: .message))
         case "ticketExpired": self = .ticketExpired(ticket: try c.decode(String.self, forKey: .ticket))
@@ -283,9 +285,10 @@ public enum AcquireResult: Codable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: K.self)
         switch self {
-        case .granted(let id, let max):
+        case .granted(let id, let max, let nice):
             try c.encode(id, forKey: .jobId)
             try c.encode(max, forKey: .maxRuntimeSeconds)
+            try c.encodeIfPresent(nice, forKey: .niceness)
             try encoder.encodeKind("granted", Empty?.none)
         case .busy(let t): try encoder.encodeKind("busy", t)
         case .off(let m):
