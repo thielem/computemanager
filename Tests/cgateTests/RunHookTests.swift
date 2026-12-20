@@ -26,13 +26,15 @@ final class Harness {
     let svc: GateService
     let server: GateServer
     let stderr = Lines()
+    /// Scripts the app itself sent to a worker.
+    let sentByApp = Lines()
 
     init(slots: Int = 1, level: GateLevel = .on, niceness: Int? = nil,
          offload: OffloadSettings = OffloadSettings()) throws {
-        let clock = clock
+        let (clock, sent) = (clock, sentByApp)
         svc = GateService(settings: GateSettings(slots: slots, niceness: niceness), level: level, clock: { clock.now },
                           isAlive: { _ in true }, pusher: .none, pollWindow: 0.3, pollStep: 0.02,
-                          autoTick: false, offload: { offload }, runOnWorker: { _, _ in true })
+                          autoTick: false, offload: { offload }, runOnWorker: { sent.add(String(decoding: $1.stdin, as: UTF8.self)); return true })
         server = svc.makeServer(path: path)
         try server.start()
     }

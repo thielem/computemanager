@@ -68,6 +68,17 @@ public enum RemoteScripts {
           done < <(ls -t "$root"/*/.cgate-workspace 2>/dev/null)
           return 0
         }
+        # mkdirs <path below $HOME>: creates it without following links a job may have left.
+        mkdirs() {
+          local cur=$HOME rest="$1/" part
+          while [ -n "$rest" ]; do
+            part=${rest%%/*}; rest=${rest#*/}
+            [ -n "$part" ] || continue
+            cur="$cur/$part"
+            [ ! -L "$cur" ] || die "$cur is a symlink; run cgate offload cleanup --all"
+            [ -d "$cur" ] || mkdir -- "$cur" || die "can't create $cur"
+          done
+        }
         # Uses $meminfo and $dr (Docker's directory).
         capacity() {
           printf 'ram_kb=%s\n' "$(awk '/^MemAvailable:/ {print $2}' "$meminfo" 2>/dev/null)"
@@ -84,7 +95,7 @@ public enum RemoteScripts {
           ids=$(docker ps -aq --filter "label=cgate.job=$job") || return 1
           [ -z "$ids" ] || return 1
           if usable "$root/$ws"; then
-            rm -f -- "${root:?}/${ws:?}/expired-${job:?}"
+            rm -f -- "${root:?}/${ws:?}/expired-${job:?}" "${root:?}/${ws:?}/stopped-${job:?}"
             read -r id rest 2>/dev/null < "$root/$ws/active" && [ "$id" = "$job" ] && rm -f -- "${root:?}/${ws:?}/active"
             touch "$root/$ws/.cgate-workspace"
           fi
@@ -144,7 +155,12 @@ public enum RemoteScripts {
 
     /// Only things with our label, and only what nobody can still be reading results from.
     private static let prune = #"""
-        docker container prune -f --filter label=cgate=1 --filter until=24h >/dev/null 2>&1
+        # Not `docker container prune`: it leaves the anonymous volumes of services behind.
+        docker ps -a --filter label=cgate=1 --filter status=created --filter status=exited --filter status=dead \
+            --format '{{.ID}} {{.CreatedAt}}' 2>/dev/null | while read -r c at; do
+          t=$(date -d "${at% *}" +%s 2>/dev/null) || continue
+          [ "$(($(date +%s) - t))" -lt 86400 ] || docker rm -v "$c" </dev/null >/dev/null 2>&1
+        done
         docker network prune -f --filter label=cgate=1 --filter until=24h >/dev/null 2>&1
         docker image prune -a -f --filter label=cgate=1 --filter until=720h >/dev/null 2>&1
         return 0
@@ -173,14 +189,14 @@ public enum RemoteScripts {
             [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
             ids=$(docker network ls -q --filter "label=cgate.workspace=$ws")
             [ -z "$ids" ] || docker network rm $ids >/dev/null 2>&1
-            rm -f -- "${root:?}/${ws:?}"/expired-*
+            rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-*
             set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
             touch "$d/.cgate-workspace"
             echo claimed=1
 
             """# + prune,
             ["ws": workspace, "job": id(job), "hash": OffloadNames.sha256(Data(worktree.utf8)),
-             "shown": worktree.replacingOccurrences(of: "\n", with: "?"),
+             "shown": ByteText.replacing("\n", in: worktree, with: "?"),
              "limit": String(Int(prepareLimit))])
     }
 
@@ -194,13 +210,15 @@ public enum RemoteScripts {
 
     /// Delete `removed` from src/, then store `files` as the manifest (before the copy starts, so
     /// an interrupted copy is still covered). Never leaves src/, whatever a job put there.
+    /// Changes nothing unless the whole input arrived: a short list would forget files for good.
     public static func applyManifest(workspace: String, removed: [String], files: [String]) -> RemoteScript {
-        RemoteScript(#"""
+        let (gone, kept) = (nulList(removed), nulList(files))
+        return RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
-            local src f p
+            local src f p in="$root/$ws/incoming"
+            cat > "$in" && [ "$(($(wc -c < "$in")))" -eq "$total" ] || { rm -f -- "${in:?}"; die "the file list did not arrive completely"; }
             src=$(cd -P -- "$root/$ws/src" && pwd -P) && [ -n "$src" ] || die "workspace missing"
             while IFS= read -r -d '' f; do
-              [ -n "$f" ] || break
               case "/$f/" in //*|*/../*) continue;; esac
               p=${f%/*}; [ "$p" != "$f" ] || p=.
               (
@@ -210,9 +228,9 @@ public enum RemoteScripts {
                 if [ -L "$f" ] || [ ! -d "$f" ]; then rm -f -- "${f:?}"; fi
                 cd -P -- "$src" && [ "$p" != . ] && rmdir -p -- "$p" 2>/dev/null
               ) </dev/null
-            done
-            cat > "$root/$ws/manifest.new" && mv -f "$root/$ws/manifest.new" "$root/$ws/manifest" || die "can't write the manifest"
-            """#, ["ws": workspace], data: nulList(removed) + Data([0]) + nulList(files))
+            done < <([ "$gone" -eq 0 ] || head -c "$gone" "$in")
+            tail -c "+$((gone + 1))" "$in" > "$root/$ws/manifest.new" && rm -f -- "${in:?}" && mv -f "$root/$ws/manifest.new" "$root/$ws/manifest" || die "can't write the manifest"
+            """#, ["ws": workspace, "gone": String(gone.count), "total": String(gone.count + kept.count)], data: gone + kept)
     }
 
     /// Make the env files readable by the owner only.
@@ -245,7 +263,7 @@ public enum RemoteScripts {
             setsid nohup bash --norc --noprofile -c "$watchdog" cgate-watchdog "$job" "$root/$ws" </dev/null >/dev/null 2>&1 &
             local n
             """# + "\n"
-        for d in directories { body += "mkdir -p -- \"$HOME\"/\(RemoteShell.quote(d)) || die \"can't create a directory for a cache\"\n" }
+        body += mkdirs(directories)
         body += #"docker network create --label cgate=1 --label "cgate.job=$job" --label "cgate.workspace=$ws" "cgate-$job" >/dev/null || die "can't create the network""# + "\n"
         for s in services {
             let container = "cgate-\(id(job))-svc-\(s.name)"
@@ -297,9 +315,10 @@ public enum RemoteScripts {
 
     /// One foreground step (setup with a stamp, before without). Output goes to stderr.
     public static func step(workspace: String, stampName: String?, stamp: String, what: String,
-                            arguments: [String]) -> RemoteScript {
+                            directories: [String] = [], arguments: [String]) -> RemoteScript {
         RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
+            \#(mkdirs(directories))
             local f="$root/$ws/stamps/$name" code
             if [ -n "$name" ]; then
               [ ! -f "$f" ] || [ "$(cat "$f")" != "$stamp" ] || { echo skipped=1; return 0; }
@@ -312,17 +331,27 @@ public enum RemoteScripts {
             """#, ["ws": workspace, "name": stampName ?? "", "stamp": stamp, "what": what])
     }
 
+    private static func mkdirs(_ directories: [String]) -> String {
+        directories.map { "mkdirs \(RemoteShell.quote($0))\n" }.joined()
+    }
+
     /// Create and start the job container; safe to repeat if the connection dropped meanwhile.
-    public static func start(workspace: String, job: UUID, limit: TimeInterval, arguments: [String]) -> RemoteScript {
+    /// Refused once the preparation expired or was torn down: no watchdog would be left.
+    public static func start(workspace: String, job: UUID, limit: TimeInterval, directories: [String] = [], arguments: [String]) -> RemoteScript {
         RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
-            local state
+            local state id until
             state=$(docker inspect -f '{{.State.Status}}' "cgate-$job" 2>/dev/null)
             if [ -z "$state" ]; then
+              \#(mkdirs(directories))
               docker create \#(arguments.map(RemoteShell.quote).joined(separator: " ")) >/dev/null || die "can't create the container"
               state=created
             fi
             if [ "$state" = created ]; then
+              read -r id until 2>/dev/null < "$root/$ws/active" && [ "$id" = "$job" ] && [ "$until" -gt "$(date +%s)" ] || {
+                docker rm -f -v "cgate-$job" >/dev/null 2>&1
+                die "the preparation expired"
+              }
               set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
               docker start "cgate-$job" >/dev/null || die "can't start the command"
             fi
@@ -338,7 +367,28 @@ public enum RemoteScripts {
             """#, ["job": id(job), "since": since ?? ""])
     }
 
-    /// `state=` (docker status, or `missing`), `code=`, `oom=`, `expired=`.
+    /// Which of `paths` (relative to src/) can be fetched, NUL-separated, parent directories
+    /// resolved: a job may have replaced one by a link, and rsync would follow it out of src/.
+    /// Called when the job container has ended; services don't mount src/, so nothing changes it.
+    public static func artifacts(workspace: String, paths: [String]) -> RemoteScript {
+        RemoteScript(#"""
+            usable "$root/$ws" || die "workspace missing"
+            local src f p dir
+            src=$(cd -P -- "$root/$ws/src" && pwd -P) && [ -n "$src" ] || die "workspace missing"
+            while IFS= read -r -d '' f; do
+              p=${f%/*}; [ "$p" != "$f" ] || p=.
+              dir=$(cd -P -- "$src/$p" 2>/dev/null && printf '%s/' "$PWD") || continue
+              case "$dir" in "$src"/*) ;; *) continue;; esac
+              f="$dir${f##*/}"
+              [ -e "$f" ] && [ ! -L "$f" ] || continue
+              printf '%s\0' "${f#"$src"/}"
+            done
+            return 0
+            """#, ["ws": workspace], data: nulList(paths))
+    }
+
+    /// `state=` (docker status, or `missing`), `code=`, `oom=`, `expired=` (by the watchdog),
+    /// `stopped=` (by `stop`).
     public static func inspect(workspace: String, job: UUID) -> RemoteScript {
         RemoteScript(#"""
             local s
@@ -350,15 +400,20 @@ public enum RemoteScripts {
               echo state=missing
             fi
             [ ! -e "$root/$ws/expired-$job" ] || echo expired=1
+            [ ! -e "$root/$ws/stopped-$job" ] || echo stopped=1
             """#, ["ws": workspace, "job": id(job)])
     }
 
-    public static func stop(job: UUID) -> RemoteScript {
+    /// Leaves a mark if the container was still running, so a job that ended by itself is not
+    /// reported as stopped.
+    public static func stop(workspace: String, job: UUID) -> RemoteScript {
         RemoteScript(#"""
             local s
             s=$(docker inspect -f '{{.State.Status}}' "cgate-$job" 2>/dev/null) || { docker ps -q >/dev/null 2>&1; return; }
-            [ "$s" != running ] || docker stop -t 5 "cgate-$job" >/dev/null
-            """#, ["job": id(job)])
+            [ "$s" = running ] || return 0
+            ! usable "$root/$ws" || : > "$root/$ws/stopped-$job"
+            docker stop -t 5 "cgate-$job" >/dev/null
+            """#, ["ws": workspace, "job": id(job)])
     }
 
     /// Remove everything of one run except the workspace itself. Repeatable.

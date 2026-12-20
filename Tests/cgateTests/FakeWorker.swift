@@ -5,7 +5,9 @@ import Shared
 /// A worker on this Mac: `ssh` runs the real scripts with a temp HOME, `rsync` copies locally,
 /// `docker` is a small shell stand-in that runs the job natively in the synced src/.
 /// `dir/drop`: the next log connection breaks after the first line. `dir/down`: ssh fails.
-final class FakeWorker {
+/// `cutBefore` / `cutAfter`: the connection breaks before / after the worker ran a script.
+/// `dir/rsync-drop`: the next rsync fails. `dir/rsync-hold`: pulls wait until it is gone.
+final class FakeWorker: Sendable {
     let dir: String
     let repo: String
     var home: String { dir + "/home" }
@@ -25,11 +27,28 @@ final class FakeWorker {
             [ ! -e '\(base)/down' ] || exit 255
             export HOME='\(base)/home' PATH='\(base)/bin':/usr/bin:/bin:/usr/sbin:/sbin
             for last; do :; done
-            /bin/bash -c "$last"; rc=$?
+            in='\(base)/stdin.'$$; cat > "$in"
+            hit() { [ -e "$1" ] && grep -qaF -- "$(cat "$1")" "$in" && rm -f "$1"; }
+            if hit '\(base)/cut-before'; then rm -f "$in"; exit 255; fi
+            /bin/bash -c "$last" < "$in"; rc=$?
+            if hit '\(base)/cut-after'; then
+              [ ! -e '\(base)/then-down' ] || mv '\(base)/then-down' '\(base)/down'
+              rc=255
+            fi
+            rm -f "$in"
             if [ -e '\(base)/dropped' ]; then rm -f '\(base)/dropped'; exit 255; fi
             exit $rc
             """)
         try tool("rsync", """
+            [ ! -e '\(base)/down' ] || exit 255
+            if [ -e '\(base)/rsync-drop' ]; then rm -f '\(base)/rsync-drop'; exit 255; fi
+            for last; do :; done
+            case "$last" in w1:*) ;; *)
+              if [ -e '\(base)/rsync-hold' ]; then
+                touch '\(base)/pulling'
+                while [ -e '\(base)/rsync-hold' ]; do sleep 0.05; done
+              fi;;
+            esac
             args=()
             while [ $# -gt 0 ]; do
               case "$1" in -e) shift;; w1:*) args+=('\(base)/home/'"${1#w1:}");; *) args+=("$1");; esac
@@ -38,6 +57,7 @@ final class FakeWorker {
             exec /usr/bin/rsync "${args[@]}"
             """)
         try tool("nproc", "echo 8")
+        try tool("date", #"case "$1" in -d) echo "$2" | grep -q '^2020-01-01 00:00:00 +0100$' && echo 1577833200;; *) exec /bin/date "$@";; esac"#)
         try tool("setsid", #"exec "$@""#)
         try tool("docker", "T='\(base)'\n" + Self.docker)
         git("init", "-q")
@@ -62,6 +82,13 @@ final class FakeWorker {
     }
 
     func touch(_ name: String) { FileManager.default.createFile(atPath: "\(dir)/\(name)", contents: nil) }
+
+    func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: "\(dir)/\(name)") }
+    func remove(_ name: String) { try? FileManager.default.removeItem(atPath: "\(dir)/\(name)") }
+    /// `when` = `cut-before` or `cut-after`.
+    func cut(_ when: String, _ text: String) throws {
+        try text.write(toFile: "\(dir)/\(when)", atomically: true, encoding: .utf8)
+    }
 
     var project: Project { Project.locate(repo)! }
     var src: String { "\(home)/offload/\(project.workspace)/src" }
@@ -102,9 +129,10 @@ final class FakeWorker {
         }
         case "$1" in
         info) echo /;;
-        image) case "$*" in *-f*) echo sha256:img;; esac;;
+        image) case "$*" in *-f*) cat "$T/image-id" 2>/dev/null || echo sha256:img;; esac;;
         build) cat > "$T/dockerfile";;
         ps)
+          case "$*" in *CreatedAt*) cat "$T/old-containers" 2>/dev/null; exit 0;; esac
           label=; for a; do case "$a" in label=*) label=${a#label=};; esac; done
           for d in "$S"/*; do
             [ -d "$d" ] && grep -qxF "$label" "$d/labels" || continue
@@ -136,7 +164,7 @@ final class FakeWorker {
         stop) for last; do :; done; kill -TERM -- "-$(cat "$S/$last/pid")"; while [ ! -s "$S/$last/code" ]; do sleep 0.05; done;;
         inspect)
           for last; do :; done; d=$S/$last; [ -d "$d" ] || exit 1
-          case "$*" in *ExitCode*) echo "$(cat "$d/status") $(cat "$d/code" 2>/dev/null || echo 0) false";; *) cat "$d/status";; esac;;
+          case "$*" in *ExitCode*) echo "$(cat "$d/status") $(cat "$d/code" 2>/dev/null || echo 0) $([ -e "$T/oom" ] && echo true || echo false)";; *) cat "$d/status";; esac;;
         logs)
           for last; do :; done; d=$S/$last
           if [ -e "$T/drop" ]; then

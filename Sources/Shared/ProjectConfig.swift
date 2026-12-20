@@ -50,7 +50,7 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
     /// false = local-only project.
     public var offload = true
     public var image: String?
-    /// Relative to the directory of the config file. Built without a context.
+    /// Relative to the folder of the config file it is in, and never outside it. Built without a context.
     public var dockerfile: String?
     public var setup: [Step] = []
     public var before: [String] = []
@@ -100,6 +100,9 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
     public func validate() throws {
         guard offload else { return }
         guard (image == nil) != (dockerfile == nil) else { throw ProjectConfigError("set either image or dockerfile") }
+        if let d = dockerfile, !Self.isInside(d) {
+            throw ProjectConfigError("dockerfile '\(d)' must be a path inside the folder of the config file")
+        }
         for i in [image].compactMap({ $0 }) + services.values.map(\.image) where !Self.isImage(i) {
             throw ProjectConfigError("invalid image '\(i)'")
         }
@@ -113,7 +116,7 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
         for p in artifacts + setup.flatMap(\.inputs) where !Self.isInside(p) {
             throw ProjectConfigError("'\(p)' must be a path inside the worktree")
         }
-        for p in caches.values where !Self.isInside(p.hasPrefix("/") ? String(p.dropFirst()) : p) {
+        for p in caches.values where !Self.isInside(ByteText.after("/", in: p) ?? p) {
             throw ProjectConfigError("invalid cache path '\(p)'")
         }
         for (n, s) in services where !(s.cpus.isFinite && s.cpus >= 0.1) || s.memoryMB < 16 {
@@ -127,8 +130,7 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
 
     /// Relative, not empty, without `.`/`..`/empty components.
     static func isInside(_ p: String) -> Bool {
-        !p.isEmpty && !p.contains("\0") && !p.contains("\n")
-            && p.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !["", ".", ".."].contains($0) }
+        !ByteText.contains(p, anyOf: "\0\n") && ByteText.components(p).allSatisfy { !["", ".", ".."].contains($0) }
     }
 
     /// `512m`, `1g`, `1.5g`.

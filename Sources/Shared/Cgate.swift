@@ -65,6 +65,11 @@ public enum CgateMessage {
         "killed: exceeded declared max runtime (\(DurationFormat.format(max)))"
     }
 
+    /// Exit 77 of a worker run.
+    public static func walltimeKilled(max: TimeInterval, worker: String) -> String {
+        walltimeKilled(max: max) + " on \(worker). If the command needs longer, run it again with a higher --max"
+    }
+
     /// Exit 78.
     public static let stoppedByUser = "killed by user: hard stop"
 

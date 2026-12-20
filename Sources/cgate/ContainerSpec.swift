@@ -48,29 +48,38 @@ struct ContainerSpec {
     /// `--mount` values are CSV.
     static func mount(_ source: String, _ target: String) -> [String] {
         let fields = ["type=bind", "source=" + source, "target=" + target].map {
-            $0.contains(where: { ",\"\n".contains($0) }) ? "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : $0
+            ByteText.contains($0, anyOf: ",\"\r\n") ? "\"" + ByteText.replacing("\"", in: $0, with: "\"\"") + "\"" : $0
         }
         return ["--mount", fields.joined(separator: ",")]
     }
 
     private var caches: [(source: String, target: String)] {
         config.caches.sorted { $0.key < $1.key }.map { name, path in
-            ("offload/.cache/\(project.id)/\(name)", path.hasPrefix("/") ? path : project.worktree + "/" + path)
+            ("offload/.cache/\(project.id)/\(name)", ByteText.isAbsolute(path) ? path : project.worktree + "/" + path)
         }
     }
 
-    /// Directories to create first (relative to the worker's home): cache sources, and mount
-    /// points inside other mounts, which Docker would otherwise create as root.
+    /// All bind mounts; sources relative to the worker's home.
+    private var mounts: [(source: String, target: String)] {
+        [(root + "/src", project.worktree), (root + "/home", Self.home)] + caches
+    }
+
+    /// Where a container path lies on the worker: in the innermost mount around it. `within`:
+    /// ignore a mount at the path itself. nil = in the container's own file system.
+    private func hostPath(_ path: String, within: Bool) -> String? {
+        mounts.compactMap { m -> (depth: Int, host: String)? in
+            if !within, Data(path.utf8) == Data(m.target.utf8) { return (m.target.utf8.count, m.source) }
+            return ByteText.after(m.target + "/", in: path).map { (m.target.utf8.count, m.source + "/" + $0) }
+        }.max { $0.depth < $1.depth }?.host
+    }
+
+    /// Directories to create first, as the SSH user (relative to its home): cache sources, mount
+    /// points inside other mounts, and the working directory, which may be empty or ignored and so
+    /// not copied. Docker would create them as root: not writable for the job, not removable for us.
     var directories: [String] {
-        caches.flatMap { c -> [String] in
-            var d = [c.source]
-            if c.target.hasPrefix(project.worktree + "/") {
-                d.append(root + "/src/" + c.target.dropFirst(project.worktree.count + 1))
-            } else if c.target.hasPrefix(Self.home + "/") {
-                d.append(root + "/home/" + c.target.dropFirst(Self.home.count + 1))
-            }
-            return d
-        }
+        caches.map(\.source)
+            + mounts.sorted { $0.target.utf8.count < $1.target.utf8.count }.compactMap { hostPath($0.target, within: true) }
+            + [hostPath(cwd, within: false)].compactMap { $0 }
     }
 
     /// Container for project code: our uid, the worktree at its Mac path, a persistent home.
