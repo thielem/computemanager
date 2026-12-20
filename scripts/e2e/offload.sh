@@ -24,12 +24,13 @@ echo "SECRET=s3cret" >"$REPO/.env"; echo no >"$REPO/a.key"
 cd "$REPO" || exit 1
 
 remote() { ssh -T -o BatchMode=yes "$W" "$@"; }
-jobs_there() { remote 'docker ps -aq --filter label=cgate=1 --filter name=cgate- | wc -l' | tr -d ' '; }
+# Containers and networks of our workspace.
+jobs_there() { remote "docker ps -aq --filter label=cgate.workspace=$WS; docker network ls -q --filter label=cgate.workspace=$WS" | wc -l | tr -d ' '; }
 run() { iso cgate run --on w --session e2e "$@"; }
 wait_running() { for _ in $(seq 150); do has "$1" 'cgate: running on w' && return 0; sleep 0.2; done; return 1; }
+WS="cme2e-$(printf %s "$REPO" | shasum -a 256 | cut -c1-8)"
 before=$(jobs_there)
 start_host --slots 1 --grace 10
-WS="cme2e-$(printf %s "$REPO" | shasum -a 256 | cut -c1-8)"
 
 echo "-- first run: output, exit code, sync"
 run --max 2m -- 'cat "sub dir/"*; ls -A; stat -c "%a %u" .env; echo "$GREETING"; id -u; pwd; echo err >&2; mkdir -p out; echo art > out/f; echo c > /cache/f; exit 7' >"$T/1.out" 2>"$T/1.err"; rc=$?

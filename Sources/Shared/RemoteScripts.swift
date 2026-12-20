@@ -171,6 +171,8 @@ public enum RemoteScripts {
             if in_use "$ws"; then echo busy=1; return 0; fi
             ids=$(docker ps -aq --filter "label=cgate.workspace=$ws") || die "Docker is not usable"
             [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
+            ids=$(docker network ls -q --filter "label=cgate.workspace=$ws")
+            [ -z "$ids" ] || docker network rm $ids >/dev/null 2>&1
             rm -f -- "${root:?}/${ws:?}"/expired-*
             set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
             touch "$d/.cgate-workspace"
