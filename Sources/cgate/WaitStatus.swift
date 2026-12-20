@@ -32,7 +32,8 @@ enum Waiter {
 enum StatusCommand {
     static func render(_ s: GateStatus, now: Date = Date()) -> String {
         var out = ["gate \(s.level.rawValue), slots \(s.leases.count)/\(s.effectiveSlots)"
-            + (s.nextSlotETA.map { ", next slot \(CgateMessage.latest($0))" } ?? "")]
+            + (s.nextSlotETA.map { ", next slot \(CgateMessage.latest($0))" } ?? "")
+            + (s.settings.niceness.map { ", nice \($0)" } ?? "")]
         for l in s.leases {
             let elapsed = DurationFormat.format(max(0, now.timeIntervalSince(l.startedAt)))
             let cmd = l.command.count <= 60 ? l.command : String(l.command.prefix(59)) + "…"

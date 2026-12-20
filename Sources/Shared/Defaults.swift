@@ -25,6 +25,10 @@ public enum Defaults {
     /// Server-side long-poll window for `waitTicket`; on timeout it answers `pending`
     /// and `cgate wait` re-polls.
     public static let waitTicketPollWindow: TimeInterval = 30
+    /// Niceness range accepted for "Reprioritize heavy jobs" (`nice -n`; 19 = lowest priority).
+    public static let nicenessRange: ClosedRange<Int> = 0...19
+    /// Recommended niceness preset (moderate).
+    public static let recommendedNiceness = 10
     /// Auto-wrap pattern list (AGENT-4). Each entry is a command prefix matched against
     /// the start of any `&&`/`;`/`|`-separated segment (matching semantics: GateCore).
     public static let autoWrapPatterns: [String] = [

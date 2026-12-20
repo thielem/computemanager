@@ -12,7 +12,7 @@ func req(_ session: String = "s1", cwd: String = "/p/a", max: TimeInterval? = ni
 }
 
 func granted(_ r: AcquireResult) -> UUID? {
-    if case .granted(let id, _) = r { return id }
+    if case .granted(let id, _, _) = r { return id }
     return nil
 }
 
@@ -457,6 +457,25 @@ func machine(slots: Int = 2, level: GateLevel = .on) -> MBox {
         m.setGate(.softStop, slots: nil, now: t0)
         #expect(m.heartbeat(JobHeartbeatRequest(jobId: a), now: t0 + 120) == .hardStop(reason: .walltime))
     }
+}
+
+@Suite struct NicenessTests {
+    @Test func grantCarriesSanitizedNiceness() {
+        let m = machine()
+        #expect(m.acquire(req("a"), now: t0).niceness == .some(nil))  // granted, off by default
+        for (set, want) in [(10, 10), (19, 19), (25, 19), (-20, 0)] {
+            var s = m.settings
+            s.niceness = set
+            m.m.setSettings(s, now: t0)
+            #expect(m.settings.niceness == want)
+        }
+        m.m.setSettings({ var s = m.settings; s.niceness = 10; return s }(), now: t0)
+        #expect(m.acquire(req("b"), now: t0).niceness == 10)
+    }
+}
+
+private extension AcquireResult {
+    var niceness: Int?? { if case .granted(_, _, let n) = self { return n }; return nil }
 }
 
 @Suite struct ReattachTests {

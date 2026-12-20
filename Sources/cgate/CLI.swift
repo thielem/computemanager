@@ -9,6 +9,7 @@ import Shared
 ///   cgate status
 ///   cgate slots <n>
 ///   cgate fan auto|performance|max
+///   cgate nice off|<0-19>
 enum Command: Equatable {
     case run(RunOptions)
     case wait(ticket: String)
@@ -16,6 +17,8 @@ enum Command: Equatable {
     case status
     case slots(Int)
     case fan(FanMode)
+    /// "Reprioritize heavy jobs": nil = off, else the niceness for `cgate run` children.
+    case nice(Int?)
     case help
 }
 
@@ -40,8 +43,10 @@ enum CLI {
                cgate status
                cgate slots <n>
                cgate fan auto|performance|max
+               cgate nice off|<0-19>
         dur: 90s, 15m, 1h, 1h30m (bare number = minutes)
         --wait: when busy, wait for the slot and run (default: exit 75 with a ticket)
+        nice: run jobs at lower CPU priority (10 recommended, 19 lowest); off = unchanged
         exit code = last command of a pipeline: don't pipe into tail/head; redirect
         (> /tmp/x.log 2>&1) and read the file afterwards
         """
@@ -70,6 +75,13 @@ enum CLI {
                 throw UsageError(description: "fan requires auto|performance|max")
             }
             return .fan(m)
+        case "nice":
+            guard rest.count == 1 else { throw UsageError(description: "nice requires off or 0-19") }
+            if rest[0] == "off" { return .nice(nil) }
+            guard let n = Int(rest[0]), Defaults.nicenessRange.contains(n) else {
+                throw UsageError(description: "nice requires off or 0-19")
+            }
+            return .nice(n)
         case "-h", "--help", "help": return .help
         default: throw UsageError(description: "unknown subcommand '\(sub)'")
         }

@@ -87,6 +87,14 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(s == GateSettings(slots: 3, patterns: ["make"], defaultMaxRuntimeSeconds: 600,
                                   maxRuntimeCapSeconds: 1800))
         #expect(s.ticketHoldSeconds == Defaults.ticketHold && s.walltimeGraceSeconds == Defaults.walltimeGrace)
+        #expect(s.niceness == nil)
+        let off = try String(decoding: JSONEncoder().encode(GateSettings()), as: UTF8.self)
+        #expect(!off.contains("niceness"))  // off: old peers see the exact old body
+        let n = try JSONDecoder().decode(GateSettings.self, from: JSONEncoder().encode(GateSettings(niceness: 19)))
+        #expect(n.niceness == 19)
+        let g = try JSONDecoder().decode(AcquireResult.self, from: Data(
+            #"{"kind":"granted","jobId":"\#(UUID().uuidString)","maxRuntimeSeconds":60}"#.utf8))
+        guard case .granted(_, 60, nil) = g else { Issue.record("old granted"); return }
         let t = try JSONDecoder().decode(TicketInfo.self, from: Data(#"{"id":"t1","position":1}"#.utf8))
         #expect(t.holdSeconds == nil)
         let h = try JSONDecoder().decode(HookCheckRequest.self,
@@ -108,6 +116,7 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
                                 settings: GateSettings())
         let replies: [GateReply] = [
             .acquire(.granted(jobId: UUID(), maxRuntimeSeconds: 900)),
+            .acquire(.granted(jobId: UUID(), maxRuntimeSeconds: 900, niceness: 10)),
             .acquire(.busy(TicketInfo(id: "t1", position: 2, eta: t0))),
             .acquire(.busy(TicketInfo(id: "t1", position: 2, eta: nil))),
             .acquire(.off(message: CgateMessage.gateOff)),

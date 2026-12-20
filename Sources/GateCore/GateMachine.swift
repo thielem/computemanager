@@ -418,7 +418,7 @@ struct GateMachine: Sendable {
         leases.append(lease)
         lastSeen[lease.jobId] = now
         promote(now: now)
-        return .granted(jobId: lease.jobId, maxRuntimeSeconds: max)
+        return .granted(jobId: lease.jobId, maxRuntimeSeconds: max, niceness: settings.niceness)
     }
 
     private func makeLease(_ r: AcquireRequest, id: UUID, start: Date, max: TimeInterval) -> Lease {
@@ -444,6 +444,7 @@ struct GateMachine: Sendable {
         s.defaultMaxRuntimeSeconds = min(max(s.defaultMaxRuntimeSeconds, 1), s.maxRuntimeCapSeconds)
         s.ticketHoldSeconds = min(max(s.ticketHoldSeconds, ticketHoldRange.lowerBound), ticketHoldRange.upperBound)
         s.walltimeGraceSeconds = min(max(s.walltimeGraceSeconds, graceRange.lowerBound), graceRange.upperBound)
+        s.niceness = s.niceness.map { min(max($0, Defaults.nicenessRange.lowerBound), Defaults.nicenessRange.upperBound) }
         return s
     }
 }

@@ -31,6 +31,7 @@ struct RunContext: Sendable {
 /// directly. After the child exits, a killed (hard stop / walltime / killJob) or interrupted
 /// run's whole process group gets SIGKILL, so TERM-ignoring grandchildren die too.
 /// Forwarded SIGINT/SIGTERM/SIGHUP escalate to SIGKILL after `killGrace`; exit 128 + signal.
+/// If `granted` carries a niceness, the child is exec'd via `nice -n` (see `niced`).
 enum Runner {
     static func run(_ o: RunOptions, _ ctx: RunContext) -> Int32 {
         let session = o.session ?? SessionLookup.resolve(env: ctx.env)
@@ -63,19 +64,21 @@ enum Runner {
         defer { signalSources.forEach { $0.cancel() } }
 
         var job: (id: UUID, max: TimeInterval, startedAt: Date)?
+        var niceness: Int?
         var announced = false
         acquiring: while true {
             waiting.beginAcquire()
             let reply = try? ctx.link.call(.acquire(acq))
             var grantedId: UUID?
-            if case .acquire(.granted(let id, _))? = reply { grantedId = id }
+            if case .acquire(.granted(let id, _, _))? = reply { grantedId = id }
             if let s = waiting.endAcquire(granted: grantedId) {  // signalled while the reply was in flight
                 waiting.abortNow()
                 return 128 + s
             }
             switch reply {
-            case .acquire(.granted(let id, let max))?:
+            case .acquire(.granted(let id, let max, let nice))?:
                 job = (id, max, Date())
+                niceness = nice
             case .acquire(.busy(let t))?:
                 guard o.wait else {
                     ctx.stderr(CgateMessage.busy(t))
@@ -110,7 +113,7 @@ enum Runner {
             waiting.abortNow()
             return 128 + s
         }
-        guard let pid = spawn(argv, env: ctx.env) else {
+        guard let pid = spawn(niced(argv, niceness), env: ctx.env) else {
             ctx.stderr("cgate: cannot run \(argv[0])")
             if let job { _ = try? ctx.link.call(.release(ReleaseRequest(jobId: job.id, exitCode: nil, reason: .spawnFailed))) }
             return CgateExit.spawnFailed
@@ -162,7 +165,7 @@ enum Runner {
                 re.pgid = pid
                 re.maxRuntimeSeconds = j.max
                 re.reattach = Reattach(jobId: j.id, startedAt: j.startedAt)
-                if case .acquire(.granted(let id, let max))? = try? ctx.link.call(.acquire(re)) {
+                if case .acquire(.granted(let id, let max, _))? = try? ctx.link.call(.acquire(re)) {
                     job = (id, max, j.startedAt)
                 }
             default:
@@ -195,6 +198,14 @@ enum Runner {
         env["SHELL"].flatMap {
             $0.hasPrefix("/") && ["bash", "zsh", "sh"].contains(($0 as NSString).lastPathComponent) ? $0 : nil
         } ?? "/bin/bash"
+    }
+
+    /// "Reprioritize heavy jobs": prefix `/usr/bin/nice -n <n>` so the child and everything it
+    /// spawns inherit the niceness (plain nice only: no taskpolicy, which would confine the job to
+    /// E-cores and throttle I/O). nil, or a value outside `Defaults.nicenessRange` → unchanged.
+    static func niced(_ argv: [String], _ niceness: Int?) -> [String] {
+        guard let n = niceness, n > 0, Defaults.nicenessRange.contains(n) else { return argv }
+        return ["/usr/bin/nice", "-n", String(n)] + argv
     }
 
     /// `wait(2)` status → shell-style exit code (128 + signal when signalled).

@@ -68,6 +68,7 @@ The heavy-command patterns are editable in the app's settings. Matching details 
 | `cgate status` | Slots, running jobs, queue |
 | `cgate slots <n>` | Set the slot count (e.g. over SSH on a headless Mac) |
 | `cgate fan auto\|performance\|max` | Set the fan mode (needs the app running) |
+| `cgate nice off\|<0-19>` | Reprioritize heavy jobs: run `cgate run` jobs (and their children) with `nice -n`. 10 = moderate (recommended), 19 = lowest priority, off = unchanged (default). Same as the Settings toggle |
 | `cgate hook` | Claude Code hook entry point (reads hook JSON on stdin) |
 
 | Exit | Meaning |

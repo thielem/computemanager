@@ -27,9 +27,9 @@ final class Harness {
     let server: GateServer
     let stderr = Lines()
 
-    init(slots: Int = 1, level: GateLevel = .on) throws {
+    init(slots: Int = 1, level: GateLevel = .on, niceness: Int? = nil) throws {
         let clock = clock
-        svc = GateService(settings: GateSettings(slots: slots), level: level, clock: { clock.now },
+        svc = GateService(settings: GateSettings(slots: slots, niceness: niceness), level: level, clock: { clock.now },
                           isAlive: { _ in true }, pusher: .none, pollWindow: 0.3, pollStep: 0.02,
                           autoTick: false)
         server = svc.makeServer(path: path)
@@ -79,6 +79,27 @@ func eventually(_ timeout: TimeInterval = 5, _ cond: () async -> Bool) async -> 
         #expect(await offPool { Runner.run(opts(["/bin/sh", "-c", "exit 0"]), ctx) } == 0)
         let s = await h.status()
         #expect(s.leases.isEmpty)
+    }
+
+    @Test func nicenessSettingNicesTheChild() async throws {
+        for (setting, expected) in [(Int?.some(10), Int32(10)), (nil, getpriority(PRIO_PROCESS, 0))] {
+            let h = try Harness(niceness: setting)
+            let ctx = h.ctx()
+            async let code = offPool { Runner.run(opts(["sleep 1"]), ctx) }
+            #expect(await eventually { await h.status().leases.first?.pgid != nil })
+            let pgid = try #require(await h.status().leases.first?.pgid)
+            errno = 0
+            #expect(getpriority(PRIO_PROCESS, id_t(pgid)) == expected && errno == 0, "\(String(describing: setting))")
+            #expect(await code == 0)
+        }
+    }
+
+    @Test func nicedArgv() {
+        #expect(Runner.niced(["make"], nil) == ["make"])
+        #expect(Runner.niced(["make"], 0) == ["make"])
+        #expect(Runner.niced(["make", "-j"], 10) == ["/usr/bin/nice", "-n", "10", "make", "-j"])
+        #expect(Runner.niced(["make"], 20) == ["make"])
+        #expect(Runner.niced(["make"], -5) == ["make"])
     }
 
     @Test func busyAndOffExitCodes() async throws {
@@ -132,7 +153,7 @@ func eventually(_ timeout: TimeInterval = 5, _ cond: () async -> Bool) async -> 
         let w = WaitingTicket(link: h.link)
         w.beginAcquire()
         #expect(await offPool { !w.abort(SIGINT) })  // reply in flight: the run loop handles it
-        guard case .success(.acquire(.granted(let id, _))) = await h.svc.handle(
+        guard case .success(.acquire(.granted(let id, _, _))) = await h.svc.handle(
             .acquire(AcquireRequest(sessionId: "x", cwd: "/x", command: "make", pid: 1))) else { Issue.record("grant"); return }
         #expect(w.endAcquire(granted: id) == SIGINT)
         await offPool { w.abortNow() }

@@ -7,6 +7,8 @@ struct SettingsView: View {
     let fan: FanViewModel
     @State private var patterns = ""
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
+    @State private var customNice = false
+    @State private var customNiceText = ""
     @FocusState private var editing: Bool
 
     /// Upper bound of the cap stepper, minutes (GATE-4 hard cap).
@@ -25,6 +27,37 @@ struct SettingsView: View {
                         seconds(\.ticketHoldSeconds), 30...600, step: 30)
                 stepRow("Kill grace", CgateMessage.human(settings.walltimeGraceSeconds),
                         seconds(\.walltimeGraceSeconds), 10...300, step: 10)
+            }
+
+            Section {
+                Toggle("Reprioritize heavy jobs", isOn: Binding(get: { settings.niceness != nil }, set: setReprioritize))
+                if settings.niceness != nil {
+                    Picker("Niceness", selection: Binding(get: { nicePreset }, set: setNicePreset)) {
+                        Text("\(Defaults.recommendedNiceness) (moderate, recommended)").tag(NicePreset.moderate)
+                        Text("\(Defaults.nicenessRange.upperBound) (lowest priority)").tag(NicePreset.lowest)
+                        Text("Custom").tag(NicePreset.custom)
+                    }
+                    if nicePreset == .custom {
+                        HStack {
+                            Text("Custom value")
+                            Spacer()
+                            TextField("0–19", text: $customNiceText)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 60)
+                                .onSubmit(commitCustomNice)
+                                .onChange(of: customNiceText) { commitCustomNice() }
+                        }
+                        if Self.parseNiceness(customNiceText) == nil {
+                            Text("Enter a whole number from 0 to 19.").font(.caption).foregroundStyle(.red)
+                        }
+                    }
+                }
+            } header: {
+                Text("CPU priority")
+            } footer: {
+                Text("Runs jobs started by cgate run with nice. Higher = yields more to other apps. "
+                     + "Only matters when the CPU is busy; idle CPU still runs jobs at full speed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section {
@@ -60,7 +93,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 400, height: 700)
+        .frame(width: 400, height: 760)
         .onAppear { reloadPatterns() }
         .onDisappear { commitPatterns() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in commitPatterns() }
@@ -124,6 +157,50 @@ struct SettingsView: View {
         s.maxRuntimeCapSeconds = min(s.maxRuntimeCapSeconds, Defaults.maxRuntimeCap)
         s.defaultMaxRuntimeSeconds = min(s.defaultMaxRuntimeSeconds, s.maxRuntimeCapSeconds)
         return s
+    }
+
+    enum NicePreset: Hashable { case moderate, lowest, custom }
+
+    private var nicePreset: NicePreset {
+        if customNice { return .custom }
+        switch settings.niceness {
+        case Defaults.recommendedNiceness: return .moderate
+        case Defaults.nicenessRange.upperBound: return .lowest
+        default: return .custom
+        }
+    }
+
+    private func setNiceness(_ n: Int?) {
+        var s = settings
+        s.niceness = n
+        guard s != settings else { return }
+        Task { await gate.updateSettings(s) }
+    }
+
+    private func setReprioritize(_ on: Bool) {
+        customNice = false
+        setNiceness(on ? Defaults.recommendedNiceness : nil)
+    }
+
+    private func setNicePreset(_ p: NicePreset) {
+        switch p {
+        case .moderate: customNice = false; setNiceness(Defaults.recommendedNiceness)
+        case .lowest: customNice = false; setNiceness(Defaults.nicenessRange.upperBound)
+        case .custom:
+            customNice = true
+            customNiceText = settings.niceness.map(String.init) ?? ""
+        }
+    }
+
+    private func commitCustomNice() {
+        guard let n = Self.parseNiceness(customNiceText) else { return }
+        setNiceness(n)
+    }
+
+    /// Custom niceness: a whole number in `Defaults.nicenessRange`, else nil.
+    static func parseNiceness(_ text: String) -> Int? {
+        guard let n = Int(text.trimmingCharacters(in: .whitespaces)), Defaults.nicenessRange.contains(n) else { return nil }
+        return n
     }
 
     private func setLogin(_ on: Bool) {
