@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import cgate
 import Shared
@@ -21,6 +22,13 @@ import Shared
         #expect(try CLI.parse(["offload", "init", "--repo"]) == .offload(.initialize(repo: true)))
         #expect(try CLI.parse(["offload", "never", "too", "small"]) == .offload(.never(reason: "too small")))
         #expect(try CLI.parse(["offload", "cleanup", "--all"]) == .offload(.cleanup(all: true)))
+        let id = UUID()
+        #expect(try CLI.parse(["offload", "stop"]) == .offload(.stop(job: nil)))
+        #expect(try CLI.parse(["offload", "stop", id.uuidString.lowercased()]) == .offload(.stop(job: id)))
+        for arg in ["*", "", "--all", "all", String(id.uuidString.prefix(8)), id.uuidString + " "] {
+            #expect(throws: UsageError.self, "\(arg)") { try CLI.parse(["offload", "stop", arg]) }
+        }
+        #expect(throws: UsageError.self) { try CLI.parse(["offload", "stop", id.uuidString, id.uuidString]) }
         for args in [["run", "--on", "a", "--local", "--", "x"], ["run", "--on", "a", "--ticket", "t", "--", "x"],
                      ["run", "--on", "-x", "--", "x"], ["run", "--on", "--", "x"], ["offload"], ["offload", "x"],
                      ["offload", "status", "x"], ["offload", "cleanup", "--al"]] {

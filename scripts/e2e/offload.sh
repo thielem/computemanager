@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Scenario C (opt-in): offload to a real worker. Takes ~8 min, needs SSH access and Docker there.
+# Scenario C (opt-in): offload to a real worker. Takes ~10 min, needs SSH access and Docker there.
 #   E2E_WORKER=ubuntu1 scripts/e2e/offload.sh
-# Headless gate host on its own socket, own offload.json, throw-away repository. On the worker it
-# touches only ~/offload/cme2e-* and containers/images with the cgate label; jobs are tiny.
+# Headless gate host on its own socket, own offload.json, throw-away repository; jobs are tiny.
+#
+# The worker may be in use. Cleanup looks at all workspaces below ~/offload and at everything with
+# the cgate label, so nothing here may see the real ones:
+#   - All connections of cgate and gatehost go through $T/ssh, which changes HOME on the worker to
+#     a new directory ~/.cme2e-XXXXXXXX. Every path of the scripts and of rsync is relative to it.
+#   - There `docker` is a wrapper that skips `prune` and the search for old containers by the cgate
+#     label. Everything else is found by job id or by workspace name, both unique to this run.
 [[ -n "${E2E_WORKER:-}" ]] || { echo "set E2E_WORKER=<ssh host>"; exit 64; }
 source "$(dirname "$0")/lib.sh"
 build || exit 1
@@ -11,15 +17,67 @@ REPO="$(cd "$T" && pwd -P)/cme2e"
 export COMPUTEMANAGER_SUPPORT_DIR="$T/support" COMPUTEMANAGER_ARTIFACTS_DIR="$T/artifacts"
 mkdir -p "$COMPUTEMANAGER_SUPPORT_DIR" "$REPO/sub dir" "$REPO/empty/dir"
 cat >"$COMPUTEMANAGER_SUPPORT_DIR/offload.json" <<J
-{"workers":[{"name":"w","sshHost":"$W","cpus":1,"memoryGB":0.25,"availability":{"ramGB":{"on":true,"value":0.5}}},
- {"name":"p","sshHost":"$W","cpus":1.5,"memoryGB":0.5,"availability":{"ramGB":{"on":true,"value":0.5}}}]}
+{"workers":[{"name":"w","sshHost":"$W","cpus":1,"memoryGB":0.25,"availability":{"ramGB":{"on":true,"value":0.5},"diskGB":{"on":true,"value":8}}},
+ {"name":"p","sshHost":"$W","cpus":1.5,"memoryGB":0.5,"availability":{"ramGB":{"on":true,"value":0.5},"diskGB":{"on":true,"value":8}}}]}
 J
+# The wrapper below only counts in builds that read this variable.
+for b in cgate gatehost; do grep -q COMPUTEMANAGER_E2E_SSH "$BIN/$b" || { echo "$b would use the real ~/offload"; exit 1; }; done
+R=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$W" 'd=$(mktemp -d "$HOME/.cme2e-XXXXXXXX") && mkdir "$d/bin" && real=$(command -v docker) && cat >"$d/bin/docker" <<J && chmod +x "$d/bin/docker" && basename "$d"
+#!/bin/sh
+case "\$2" in prune) exit 0;; esac
+case "\$1 \$*" in "ps "*" label=cgate=1 "*) exit 0;; esac
+exec $real "\$@"
+J')
+[[ "$R" =~ ^\.cme2e-[A-Za-z0-9]{8}$ ]] || { echo "can't create a directory on $W"; exit 1; }
+hash8() { printf %s "$1" | shasum -a 256 | cut -c1-8; }
+REPO2="$(dirname "$REPO")/second/cme2e"
+WS="cme2e-$(hash8 "$REPO")" WS2="cme2e-$(hash8 "$REPO2")" CACHE="cme2e-$(hash8 "$REPO/.git")"
+# Retries while the worker can't be reached, so an outage never looks like "nothing there".
+remote() {
+  local out rc
+  for _ in $(seq 24); do
+    out=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$W" "$@" </dev/null); rc=$?
+    [[ $rc -ne 255 ]] && { [[ -z "$out" ]] || printf '%s\n' "$out"; return $rc; }
+    sleep 5
+  done
+  echo UNREACHABLE; return 255
+}
+# Everything this run made on the worker, also after an abort: first our processes here, then
+# containers and networks of our two workspaces, the directory, and the image of our repository.
+clean_worker() {
+  local p ws there="" left=""
+  [[ "$R $WS $WS2 $CACHE" =~ ^\.cme2e-[A-Za-z0-9]{8}(\ cme2e-[0-9a-f]{8}){3}$ ]] || return 0
+  for p in $(jobs -p); do pkill -KILL -P "$p"; kill -KILL "$p"; done 2>/dev/null
+  stop_host
+  for ws in "$WS" "$WS2"; do
+    there+="docker ps -aq --filter label=cgate.workspace=$ws | xargs -r docker rm -f -v >/dev/null; "
+    there+="docker network ls -q --filter label=cgate.workspace=$ws | xargs -r docker network rm >/dev/null; "
+  done
+  for ws in "$WS" "$WS2"; do left+="docker ps -a --filter label=cgate.workspace=$ws --format '{{.Names}}'; "; done
+  # A script that was still going on (e.g. pulling an image) can create one more container after
+  # the directory is gone. So again after a few seconds; what comes even later is not found.
+  if remote "$there rm -rf -- \"\${HOME:?}/$R\"; $there sleep 8; $there docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=cgate:$CACHE-*' | xargs -r docker rmi >/dev/null; [ ! -e \"\$HOME/$R\" ]"; then R=""
+  else echo "could not clean up on $W: ~/$R, workspaces $WS $WS2"; R=""; fi
+  left=$(remote "$left")
+  [[ -z "$left" ]] || echo "left on $W: $left"
+}
+trap clean_worker EXIT
+trap 'exit 130' INT TERM
+echo "directory on $W: ~/$R"
 # Breaks one connection when $T/drop holds a text that is in the script being sent:
 # `lost <text>` = the script runs, its answer is lost; `kill <text>` = ssh is killed after 3 s.
 cat >"$T/ssh" <<J
 #!/bin/bash
-for last; do :; done
-case "\$last" in "bash --norc"*) ;; *) exec /usr/bin/ssh "\$@";; esac
+echo x >>"$T/ssh.log"
+enter='cd "\$HOME/$R" && export DOCKER_CONFIG="\$HOME/.docker" PATH="\$PWD/bin:\$PATH" HOME="\$PWD" && exec '
+args=() entered=0
+for a; do
+  if [ \$entered = 0 ]; then case "\$a" in "bash --norc --noprofile -s"|rsync) a=\$enter\$a; entered=1;; esac; fi
+  args+=("\$a")
+done
+[ \$entered = 1 ] || { echo "e2e: unexpected ssh call" >&2; exit 99; }
+set -- "\${args[@]}"
+case "\$a" in *"bash --norc --noprofile -s") ;; *) exec /usr/bin/ssh "\$@";; esac
 in=\$(mktemp "$T/stdin.XXXXXX"); cat >"\$in"
 if read -r how text 2>/dev/null <"$T/drop" && grep -qaF -- "\$text" "\$in"; then
   rm -f "$T/drop"
@@ -42,16 +100,6 @@ echo hash >"$REPO/#notes"; echo semi >"$REPO/;semi"
 echo "SECRET=s3cret" >"$REPO/.env"; echo no >"$REPO/a.key"
 cd "$REPO" || exit 1
 
-# Retries while the worker can't be reached, so an outage never looks like "nothing there".
-remote() {
-  local out rc
-  for _ in $(seq 24); do
-    out=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$W" "$@" </dev/null); rc=$?
-    [[ $rc -ne 255 ]] && { [[ -z "$out" ]] || printf '%s\n' "$out"; return $rc; }
-    sleep 5
-  done
-  echo UNREACHABLE; return 255
-}
 # Containers and networks of our workspace.
 jobs_there() { remote "docker ps -aq --filter label=cgate.workspace=$WS; docker network ls -q --filter label=cgate.workspace=$WS" | wc -l | tr -d ' '; }
 # --wait: a network outage while preparing is retried by cgate itself. run_once: one try.
@@ -70,9 +118,10 @@ note_volumes() {
 PG='"image":"postgres:16","env":{"PGHOST":"db","PGUSER":"postgres","PGPASSWORD":"x"},
  "services":{"db":{"image":"postgres:16","cpus":0.5,"memory":"256m","env":{"POSTGRES_PASSWORD":"x"},"readyCommand":"pg_isready -h localhost"}}'
 wait_running() { for _ in $(seq 900); do has "$1" 'cgate: running on [wp] ' && return 0; sleep 0.2; done; return 1; }
-WS="cme2e-$(printf %s "$REPO" | shasum -a 256 | cut -c1-8)"
 before=$(jobs_there)
 start_host --slots 1 --grace 10
+iso cgate offload status
+[[ -s "$T/ssh.log" ]] || { echo "connections don't go through $T/ssh"; exit 1; }
 
 echo "-- first run: output, exit code, sync"
 run --max 2m -- 'cat "sub dir/"*; ls -A; stat -c "%a %u" .env; echo "$GREETING"; id -u; pwd; echo err >&2; mkdir -p out; echo art > out/f; echo c > /cache/f; cat "#notes" ";semi"; echo 1 > "#art"; ln -s /etc evil; exit 7' >"$T/1.out" 2>"$T/1.err"; rc=$?
@@ -89,13 +138,12 @@ check "names starting with # and ; copied both ways" bash -c "grep -qx hash '$T/
 check "artifact behind a link out of the worktree not fetched" test -z "$(find "$T/artifacts" -name hostname)"
 check "missing artifact is reported" has "$T/1.err" "some were missing"
 check "nothing left but the workspace" test "$(jobs_there)" = "$before"
-check "modes of root and workspace" test "$(remote "stat -c %a offload offload/$WS" | xargs)" = "700 700"
+check "modes of root and workspace" test "$(remote "stat -c %a $R/offload $R/offload/$WS" | xargs)" = "700 700"
 check "no secret in output or host log" bash -c "! grep -rq s3cret '$T/1.out' '$T/1.err' '$HOSTLOG'"
 
 echo "-- in the background, own app and worktree: cgate and app die, nobody comes back (checked at the end)"
-REPO2="$(dirname "$REPO")/second/cme2e"; mkdir -p "$(dirname "$REPO2")"; cp -R "$REPO" "$REPO2"
+mkdir -p "$(dirname "$REPO2")"; cp -R "$REPO" "$REPO2"
 echo "{$PG}" >"$REPO2/.cgate.json"
-WS2="cme2e-$(printf %s "$REPO2" | shasum -a 256 | cut -c1-8)"
 SOCK1=$SOCK HOST1=$HOST_PID SOCK="/tmp/cm-e2e-$$-2.sock"
 start_host --slots 1 --grace 10
 (cd "$REPO2" && ON=p run --max 5s -- 'sleep 300') >"$T/ws2.out" 2>"$T/ws2.err" & P=$!
@@ -113,10 +161,37 @@ start=$(date +%s); run --max 2m -- true 2>"$T/2b.err"; echo "  (repeated run of 
 
 (cd empty/dir && run --max 2m -- 'touch x && stat -c %u . && pwd && touch ../../link/deep/f') >"$T/2c.out" 2>"$T/2c.err"; rc=$?
 check "empty working directory and cache below a linked folder are there and writable (got $rc)" bash -c "[[ $rc -eq 0 ]] && grep -qxF '$REPO/empty/dir' '$T/2c.out'"
-check "nothing in the workspace belongs to root" test -z "$(remote "find offload/$WS -user 0")"
+check "nothing in the workspace belongs to root" test -z "$(remote "find $R/offload/$WS -user 0")"
+
+cp .cgate.json "$T/config"
+echo "-- env files: copied, then not any more"
+echo "OPEN=1" >open.env
+for e in true false true; do
+  echo "{\"image\":\"busybox:1.36\",\"envFiles\":$e,\"before\":[\"ls -A > seen\"]}" >.cgate.json
+  run --max 1m -- 'grep -x -e .env -e open.env seen | xargs' >"$T/env.out" 2>"$T/env.err"; rc=$?
+  [[ $e == true ]] && want=".env open.env" || want=open.env
+  check "envFiles $e: before the first step there is: $(cat "$T/env.out") (got $rc)" test "$rc $(cat "$T/env.out")" = "0 $want"
+  there=$(remote "cd $R/offload/$WS/src && ls -A | grep -x -e .env -e open.env | xargs")
+  check "the same on the worker's disk: $there" test "$there" = "$want"
+done
+rm open.env; cp "$T/config" .cgate.json
+
+echo "-- services with a command"
+S3='"s3":{"image":"quay.io/minio/minio:latest","cpus":0.5,"memory":"256m"'
+cat >.cgate.json <<J
+{"image":"busybox:1.36","services":{$S3,"command":["server","/data"]},
+ "web":{"image":"busybox:1.36","cpus":0.2,"memory":"32m","readyCommand":"wget -qO- http://localhost:8080/x",
+  "command":["sh","-c","echo \"it's \$0 \$1\" > /tmp/x; exec httpd -f -p 8080 -h /tmp","--privileged","a  b"]}}}
+J
+live='up=no; for i in $(seq 40); do wget -T 3 -qO- http://s3:9000/minio/health/live && up=yes && break; sleep 1; done; echo $up'
+ON=p run --max 2m -- "$live; wget -qO- http://web:8080/x" >"$T/cmd.out" 2>"$T/cmd.err"; rc=$?
+check "MinIO runs, arguments arrive unchanged (got $rc: $(xargs -0 <"$T/cmd.out"))" test "$(cat "$T/cmd.out")" = $'yes\n'"it's --privileged a  b"
+echo "{\"image\":\"busybox:1.36\",\"services\":{$S3}}}" >.cgate.json
+ON=p run --max 2m -- "${live/40/5}" >"$T/cmd2.out" 2>"$T/cmd2.err"; rc=$?
+check "the same image without a command does not (got $rc)" test "$rc $(cat "$T/cmd2.out")" = "0 no"
+cp "$T/config" .cgate.json
 
 echo "-- connection lost while preparing and while starting"
-cp .cgate.json "$T/config"
 echo "{$PG,\"before\":[\"sleep 8\"]}" >.cgate.json
 echo "kill what='before step 1'" >"$T/drop"
 for _ in 1 2 3; do  # again if the network failed before the step was reached
@@ -173,6 +248,30 @@ kill -TERM "$(pgrep -P $P -x cgate || echo $P)"; wait $P; rc=$?
 cp "$T/config" .cgate.json
 check "SIGTERM: 143, container gone (got $rc)" test "$rc $(jobs_there)" = "143 $before"
 
+echo "-- cgate offload stop: a running job, then what is left of an ended one"
+ON=p run --max 5m -- 'sleep 300' >"$T/s1.out" 2>"$T/s1.err" & P=$!
+wait_running "$T/s1.err"
+iso cgate offload stop >"$T/s1.stop" 2>&1; rc=$?
+wait $P; code=$?
+check "job stopped (got $rc): $(cat "$T/s1.stop")" test "$rc $(jobs_there)" = "0 $before"
+check "its cgate run ends with 78 and says why (got $code)" bash -c "[[ $code -eq 78 ]] && grep -q 'cgate offload stop' '$T/s1.err'"
+iso cgate offload stop >"$T/s2.stop" 2>&1; rc=$?
+check "nothing to stop is no error (got $rc)" bash -c "[[ $rc -eq 0 ]] && grep -q 'nothing to stop' '$T/s2.stop'"
+echo "{$PG}" >.cgate.json
+ON=p run --max 5m -- 'sleep 2; exit 3' >"$T/s3.out" 2>"$T/s3.err" & P=$!
+wait_running "$T/s3.err"; note_volumes "$WS"
+kill -9 "$(pgrep -P $P -x cgate || echo $P)" "$HOST_PID"; wait $P 2>/dev/null; HOST_PID=""; rm -f "$SOCK"
+sleep 4; start_host --slots 1 --grace 10
+cp "$T/config" .cgate.json
+run --max 1m -- 'echo next' >"$T/s4.out" 2>"$T/s4.err" & P=$!
+for _ in $(seq 100); do has "$T/s4.err" 'in use by job' && break; sleep 0.3; done
+check "the next run says who has the workspace: $(grep -o 'in use by job.*' "$T/s4.err" | cut -c1-90)" has "$T/s4.err" 'in use by job [0-9a-f-]{36}, which ended at [0-9:]+ and is being cleaned up .*cgate offload stop'
+J=$(grep -oE 'offload stop [0-9a-f-]{36}' "$T/s4.err" | head -1 | cut -d' ' -f3)
+start=$(date +%s); iso cgate offload stop "$J" >"$T/s4.stop" 2>&1; rc=$?
+wait $P; code=$?
+check "freed at once, the waiting run starts (got $rc, $code, $(( $(date +%s) - start ))s): $(cat "$T/s4.stop")" test "$rc $code $(cat "$T/s4.out")" = "0 0 next"
+check "nothing left" test "$(jobs_there)" = "$before"
+
 echo "-- cgate frozen past the time limit (as if the Mac slept), the job ended by itself"
 run --max 5s -- 'sleep 2; echo done; exit 6' >"$T/5b.out" 2>"$T/5b.err" & P=$!
 wait_running "$T/5b.err"
@@ -222,9 +321,23 @@ check "its next run removes the rest (got $rc)" test "$rc $(remote "docker ps -a
 n=$(sort -u "$T/volumes" | wc -l | tr -d ' ')
 left=$(remote "for v in $(sort -u "$T/volumes" | xargs); do docker volume inspect -f '{{.Name}}' \$v 2>/dev/null; done; true")
 check "all $n anonymous volumes gone: drop, kill, dead cgate, dead app, watchdog ($left)" bash -c "[[ $n -ge 5 && -z '$left' ]]"
-for _ in $(seq 10); do w=$(remote 'pgrep -fc "[c]gate-watchdog"'); [[ "$w" == 0 ]] && break; sleep 1; done
+for _ in $(seq 10); do w=$(remote "pgrep -fc '[c]gate-watchdog .*/$R/'"); [[ "$w" == 0 ]] && break; sleep 1; done
 check "no watchdog left" test "$w" = 0
 
-CACHE="cme2e-$(printf %s "$REPO/.git" | shasum -a 256 | cut -c1-8)"
-[[ "$WS $WS2 $CACHE" =~ ^cme2e-[0-9a-f]{8}\ cme2e-[0-9a-f]{8}\ cme2e-[0-9a-f]{8}$ ]] && remote "rm -rf -- \"\${HOME:?}/offload/$WS\" \"\${HOME:?}/offload/$WS2\" \"\${HOME:?}/offload/.cache/$CACHE\"; docker images -q --filter label=cgate=1 --filter 'reference=cgate:cme2e-*' | sort -u | xargs -r docker rmi -f >/dev/null"
+echo "-- cleanup: five workspaces, then low disk (only below ~/$R)"
+stop_host; start_host --slots 1 --grace 10  # its own cleanup comes 5 min after the start, not in between
+F=cme2e-fake-0000000
+there() { remote "cd $R/offload && ls -d -- *-*" | sort | xargs; }
+sorted() { printf '%s\n' "$@" | sort | xargs; }
+remote "cd $R/offload && for i in 1 2 3 4 5 6; do mkdir -p $F\$i/src && printf 'cgate-workspace\nx\ny\n' >$F\$i/.cgate-workspace && touch -d \"\$i hours ago\" $F\$i/.cgate-workspace; done; echo job \$((\$(date +%s) + 3600)) >${F}6/active"
+check "eight there" test "$(there)" = "$(sorted "$WS" "$WS2" ${F}1 ${F}2 ${F}3 ${F}4 ${F}5 ${F}6)"
+run --max 1m -- true 2>"$T/13.err"; rc=$?
+check "five left, the oldest is in use and stays (got $rc): $(there)" test "$rc $(there)" = "0 $(sorted "$WS" "$WS2" ${F}1 ${F}2 ${F}6)"
+sed -i '' 's/"value":8}/"value":99999}/' "$COMPUTEMANAGER_SUPPORT_DIR/offload.json"
+check "disk rule is set to 99999 GB" test "$(grep -c '"value":99999}' "$COMPUTEMANAGER_SUPPORT_DIR/offload.json")" = 2
+run_once --max 1m -- true 2>"$T/14.err"; rc=$?
+check "low disk: 80 (got $rc): $(cut -c1-90 "$T/14.err" | tail -1)" bash -c "[[ $rc -eq 80 ]] && grep -q 'disk free, needs 99999 GB' '$T/14.err'"
+check "idle ones removed, its own and the one in use stay: $(there)" test "$(there)" = "$(sorted "$WS" ${F}6)"
+
+clean_worker
 finish

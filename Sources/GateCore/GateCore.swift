@@ -141,7 +141,7 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
                 return m.snapshot(now: now)
             }))
         case .killJob(let r):
-            let s: GateStatus? = mutate { m, now in m.killJob(r.jobId, soft: r.soft == true, now: now) ? m.snapshot(now: now) : nil }
+            let s: GateStatus? = mutate { m, now in m.killJob(r.jobId, soft: r.soft == true, quiet: r.quiet == true, now: now) ? m.snapshot(now: now) : nil }
             guard let s else { return .failure(WireError(.invalidState, "unknown job \(r.jobId)")) }
             return .success(.killJob(s))
         case .cancelTicket(let r):
@@ -255,10 +255,10 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
     }
 
     /// Once a day: old workspaces (with their env files) go even if nothing is offloaded any more.
-    private func cleanUpWorkers() {
+    func cleanUpWorkers() {
         guard let s = try? offload() else { return }
         for w in s.workers where w.problem == nil {
-            workerQueue.async { [runOnWorker] in _ = runOnWorker(w, RemoteScripts.cleanup(all: false)) }
+            workerQueue.async { [runOnWorker] in _ = runOnWorker(w, RemoteScripts.cleanup(all: false, minDisk: w.availability.diskGB)) }
         }
     }
 

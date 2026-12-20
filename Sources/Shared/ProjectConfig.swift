@@ -24,15 +24,18 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
         public var cpus: Double
         public var memoryMB: Int
         public var readyCommand: String?
+        /// Arguments after the image: replaces its default command, its entrypoint stays. Empty = none.
+        public var command: [String]
 
-        enum K: String, CodingKey, CaseIterable { case image, env, cpus, memory, readyCommand }
+        enum K: String, CodingKey, CaseIterable { case image, env, cpus, memory, readyCommand, command }
         public init(image: String, env: [String: String] = [:], cpus: Double = 1, memoryMB: Int = 512,
-                    readyCommand: String? = nil) {
+                    readyCommand: String? = nil, command: [String] = []) {
             self.image = image
             self.env = env
             self.cpus = cpus
             self.memoryMB = memoryMB
             self.readyCommand = readyCommand
+            self.command = command
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.strict(K.self)
@@ -43,7 +46,8 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
             self.init(image: try c.decode(String.self, forKey: .image),
                       env: try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:],
                       cpus: try c.decodeIfPresent(Double.self, forKey: .cpus) ?? 1, memoryMB: mb,
-                      readyCommand: try c.decodeIfPresent(String.self, forKey: .readyCommand))
+                      readyCommand: try c.decodeIfPresent(String.self, forKey: .readyCommand),
+                      command: try c.decodeIfPresent([String].self, forKey: .command) ?? [])
         }
     }
 
@@ -60,9 +64,11 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
     public var services: [String: Service] = [:]
     /// Worktree-relative paths fetched after the run.
     public var artifacts: [String] = []
+    /// false = env files that git ignores stay on the Mac, and copies of earlier runs are deleted.
+    public var envFiles = true
 
     enum K: String, CodingKey, CaseIterable {
-        case offload, image, dockerfile, setup, before, env, caches, services, artifacts
+        case offload, image, dockerfile, setup, before, env, caches, services, artifacts, envFiles
     }
 
     public init() {}
@@ -78,6 +84,7 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
         caches = try c.decodeIfPresent([String: String].self, forKey: .caches) ?? [:]
         services = try c.decodeIfPresent([String: Service].self, forKey: .services) ?? [:]
         artifacts = try c.decodeIfPresent([String].self, forKey: .artifacts) ?? []
+        envFiles = try c.decodeIfPresent(Bool.self, forKey: .envFiles) ?? true
     }
 
     public static func parse(_ data: Data) throws -> ProjectConfig {
@@ -121,6 +128,9 @@ public struct ProjectConfig: Decodable, Sendable, Equatable {
         }
         for (n, s) in services where !(s.cpus.isFinite && s.cpus >= 0.1) || s.memoryMB < 16 {
             throw ProjectConfigError("service \(n): cpus or memory too small")
+        }
+        for (n, s) in services where s.command.contains(where: { ByteText.contains($0, anyOf: "\0") }) {
+            throw ProjectConfigError("service \(n): command contains a NUL character")
         }
     }
 

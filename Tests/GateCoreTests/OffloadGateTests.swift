@@ -54,7 +54,9 @@ private func box(slots: Int = 1, level: GateLevel = .on, workerSlots: Int = 1) -
         #expect(refused(b.acquire(wreq(worker: "off"), now: t0))?.retry == false)
         #expect(refused(b.acquire(wreq("../x"), now: t0))?.retry == false)
         let id = job(b.acquire(wreq(), now: t0))
-        #expect(refused(b.acquire(wreq(), now: t0))?.reason.contains("worktree") == true)
+        #expect(refused(b.acquire(wreq(), now: t0))?.reason == CgateMessage.workspaceInUse(WorkspaceHolder(job: id!, state: .preparing, since: t0)))
+        _ = b.m.heartbeat(JobHeartbeatRequest(jobId: id!, phase: .running), now: t0 + 1)
+        #expect(refused(b.acquire(wreq(), now: t0 + 2))?.reason == CgateMessage.workspaceInUse(WorkspaceHolder(job: id!, state: .running, since: t0 + 1)))
         #expect(job(b.acquire(wreq("p-00000002"), now: t0)) != nil)
         #expect(refused(b.acquire(wreq("p-00000003"), now: t0))?.retry == true)
         b.release(id!, now: t0)
@@ -111,6 +113,19 @@ private func box(slots: Int = 1, level: GateLevel = .on, workerSlots: Int = 1) -
         #expect(calls.all.allSatisfy { $0 == RemoteScripts.teardown(workspace: "p-00000001", job: id) })
         guard case .success(.offloadStatus(let s)) = await svc.handle(.offloadStatus) else { Issue.record("status"); return }
         #expect(s.leases.isEmpty && s.settings.workers.map(\.name) == ["w1"])
+    }
+
+    /// The daily cleanup uses each worker's own disk rule.
+    @Test func cleanupGetsTheDiskRule() {
+        let calls = Recorder<RemoteScript>()
+        var w = Worker(name: "w1")
+        w.availability.diskGB.value = 20
+        let worker = w
+        let svc = GateService(settings: GateSettings(), level: .on, clock: { t0 }, isAlive: { _ in true }, pusher: .none,
+                              pollWindow: 0.1, autoTick: false, offload: { OffloadSettings(workers: [worker]) },
+                              runOnWorker: { _, s in calls.add(s); return true })
+        svc.cleanUpWorkers()
+        #expect(waitUntil { calls.all == [RemoteScripts.cleanup(all: false, minDisk: OffloadLimit(value: 20))] })
     }
 
     @Test func lostJobsAreRemovedByTheApp() async {

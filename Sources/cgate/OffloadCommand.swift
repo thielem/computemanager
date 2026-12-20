@@ -8,6 +8,8 @@ enum OffloadAction: Equatable {
     case never(reason: String?)
     case reset
     case cleanup(all: Bool)
+    /// nil = the job(s) of the current worktree.
+    case stop(job: UUID?)
 }
 
 /// `cgate offload …` (docs/design.md §12.4, §12.5).
@@ -17,6 +19,8 @@ struct OffloadCommand {
     var projectsDir = Paths.offloadProjectsDirectory
     var settingsFile = Paths.offloadFile
     var shell = RemoteShell()
+    /// `stop`: how long a live `cgate run` gets to end its job itself.
+    var stopPatience: TimeInterval = 20
     var out: (String) -> Void = { print($0) }
     var err: (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
 
@@ -24,6 +28,7 @@ struct OffloadCommand {
         switch a {
         case .status: return status()
         case .cleanup(let all): return cleanup(all: all)
+        case .stop(let job): return stop(job)
         case .initialize, .never, .reset:
             guard let p = Project.locate(cwd) else {
                 err("cgate: \(cwd) is not in a git repository")
@@ -81,7 +86,9 @@ struct OffloadCommand {
               before     ["python migrate.py"]  before every run
               caches     {"uv": "\(ContainerSpec.home)/.cache/uv"}  kept between runs, shared by all worktrees
               services   {"db": {"image": "postgres:16", "env": {}, "memory": "512m", "readyCommand": "pg_isready"}}
+                         "command": ["server", "/data"] in a service: arguments for its image's entrypoint
               artifacts  ["dist"]  copied back after the run, never into the worktree
+              "envFiles": false   don't copy env files that git ignores (.env*, *.env); copies of earlier runs are deleted
               "offload": false  marks the project as local-only
             """)
         return 0
@@ -104,6 +111,10 @@ struct OffloadCommand {
         for w in s.settings.workers {
             let used = s.leases.filter { $0.worker == w.name }.count
             out("\(w.name) [\(w.sshHost)] slots \(used)/\(w.slots): \(state(w))")
+            for l in s.leases where l.worker == w.name {
+                out("  job \(RemoteScripts.id(l.jobId)) \(l.displayName), "
+                    + "\(l.phase == .preparing ? "preparing" : "running") since \(CgateMessage.clock(l.startedAt))")
+            }
         }
         if let p = Project.locate(cwd) {
             let config: String
@@ -134,7 +145,7 @@ struct OffloadCommand {
         guard let s = workers() else { return 1 }
         var code: Int32 = 0
         for w in s.settings.workers where w.problem == nil {
-            guard let r = shell.run(RemoteScripts.cleanup(all: all), on: w, timeout: 300), r.code == 0 else {
+            guard let r = shell.run(RemoteScripts.cleanup(all: all, minDisk: w.availability.diskGB), on: w, timeout: 300), r.code == 0 else {
                 err("\(w.name): cleanup failed")
                 code = 1
                 continue

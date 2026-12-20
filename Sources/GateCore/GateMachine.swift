@@ -250,8 +250,10 @@ struct GateMachine: Sendable {
             return .workerUnavailable(reason: "invalid workspace", retry: false)
         }
         let there = leases.filter { $0.worker == name }
-        guard !there.contains(where: { $0.workspace == workspace }) else {
-            return .workerUnavailable(reason: "another job of this worktree is running there", retry: true)
+        if let l = there.first(where: { $0.workspace == workspace }) {
+            let state: WorkspaceHolder.State = l.state == .killing ? .stopping : l.phase == .preparing ? .preparing : .running
+            let holder = WorkspaceHolder(job: l.jobId, state: state, since: l.state == .killing ? l.stopRequestedAt : l.startedAt)
+            return .workerUnavailable(reason: CgateMessage.workspaceInUse(holder), retry: true)
         }
         guard there.count < w.slots else {
             return .workerUnavailable(reason: "all \(w.slots) slots are taken", retry: true)
@@ -360,7 +362,7 @@ struct GateMachine: Sendable {
 
     /// False if the job is unknown. `soft`: only a running job becomes `stopRequested` (notice, no
     /// signal); a job already stop-requested or killing is left as is.
-    mutating func killJob(_ jobId: UUID, soft: Bool = false, now: Date) -> Bool {
+    mutating func killJob(_ jobId: UUID, soft: Bool = false, quiet: Bool = false, now: Date) -> Bool {
         advance(now: now)
         guard let i = leases.firstIndex(where: { $0.jobId == jobId }) else { return false }
         if soft {
@@ -375,8 +377,8 @@ struct GateMachine: Sendable {
             leases[i].state = .killing
             leases[i].stopReason = .userKill
             leases[i].stopRequestedAt = now
-            notify(leases[i].sessionId, Self.killNotice(leases[i].command), agent: leases[i].agentId,
-                   socket: leases[i].messagingSocket, job: jobId)
+            if !quiet { notify(leases[i].sessionId, Self.killNotice(leases[i].command), agent: leases[i].agentId,
+                   socket: leases[i].messagingSocket, job: jobId) }
         }
         return true
     }

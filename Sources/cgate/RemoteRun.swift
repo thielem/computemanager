@@ -108,6 +108,8 @@ struct RemoteRunner {
         case unavailable(String)
         case failed(String)
         case stopped
+        /// Torn down by `cgate offload stop` or the app.
+        case removed
     }
 
     let options: RunOptions
@@ -284,9 +286,11 @@ struct RemoteRunner {
         private func giveUp(_ f: Failure) -> Attempt {
             showFailedStep(f)
             let clean = !progress.claimed || teardown(tries: 2)
+            // Also if something else failed first: a stopped job must not be tried again by `--wait`.
+            if let c = monitor.cause { return .done(stopped(c, clean: clean)) }
             switch f {
+            case .removed: return .done(removed(clean: clean))
             case .stopped:
-                if let c = monitor.cause { return .done(stopped(c, clean: clean)) }
                 monitor.release(exitCode: nil, reason: clean ? .spawnFailed : .lost)
                 ctx.stderr(CgateMessage.prepareFailed(worker.name, "it took longer than \(DurationFormat.format(remote.prepareLimit))"))
                 return .done(CgateExit.workerUnavailable)
@@ -303,7 +307,8 @@ struct RemoteRunner {
         /// The end of the failed step's output. Not after a stop, nor for every try of `--wait`.
         private func showFailedStep(_ f: Failure) {
             switch f {
-            case .stopped where monitor.cause != nil: return
+            case _ where monitor.cause != nil: return
+            case .removed: return
             case .unavailable where runner.options.wait: return
             default: break
             }
@@ -317,12 +322,20 @@ struct RemoteRunner {
             switch c {
             case .gate(let r):
                 monitor.release(exitCode: nil, reason: clean ? .killed : .lost)
-                ctx.stderr(r == .walltime ? CgateMessage.walltimeKilled(max: max, worker: worker.name) : CgateMessage.stoppedByUser)
+                ctx.stderr(r == .walltime ? CgateMessage.walltimeKilled(max: max, worker: worker.name)
+                           : r == .userKill ? CgateMessage.jobStopped(worker.name) : CgateMessage.stoppedByUser)
                 return CgateExit.forHardStop(r)
             case .signal(let s):
                 monitor.release(exitCode: nil, reason: clean ? .interrupted : .lost)
                 return 128 + s
             }
+        }
+
+        /// Somebody else stopped the job on the worker.
+        private func removed(clean: Bool) -> Int32 {
+            monitor.release(exitCode: nil, reason: clean ? .killed : .lost)
+            ctx.stderr(CgateMessage.jobStopped(worker.name))
+            return CgateExit.stoppedByUser
         }
 
         // MARK: Steps
@@ -345,7 +358,9 @@ struct RemoteRunner {
             switch r {
             case .exited(0): return out
             case .exited(255), .signalled, .notStarted: throw Failure.unavailable("not reachable over SSH")
-            case .exited(3): throw Failure.failed(RemoteOutput.parse(String(decoding: out, as: UTF8.self))["error"] ?? "unknown error")
+            case .exited(3):
+                let why = RemoteOutput.parse(String(decoding: out, as: UTF8.self))["error"] ?? "unknown error"
+                throw why == RemoteScripts.stopped ? Failure.removed : .failed(why)
             case .exited(let c): throw Failure.failed("remote script failed (\(c))")
             case .cancelled: throw Failure.stopped
             }
@@ -353,7 +368,8 @@ struct RemoteRunner {
 
         private func prepare(limit: Date) throws -> ContainerSpec {
             log.begin("sync")
-            let p = try call(RemoteScripts.probe(keep: project.workspace, meminfo: remote.meminfo), until: limit)
+            let p = try call(RemoteScripts.probe(keep: project.workspace, minDisk: worker.availability.diskGB,
+                                                 meminfo: remote.meminfo), until: limit)
             if let why = Capacity.problem(p, worker.availability) { throw Failure.unavailable(why) }
             guard let uid = p["uid"], let gid = p["gid"], let home = p["home"], home.hasPrefix("/"),
                   let cpus = p["cpus"].flatMap(Double.init) else { throw Failure.failed("unexpected answer from the worker") }
@@ -366,7 +382,8 @@ struct RemoteRunner {
                                                  prepareLimit: remote.prepareLimit), until: limit)
             guard c["claimed"] == "1" else {
                 progress.claimed = false
-                throw Failure.unavailable("the workspace is in use")
+                throw Failure.unavailable(c["cleaning"] == "1" ? CgateMessage.workerCleaning
+                                          : CgateMessage.workspaceInUse(WorkspaceHolder(c)))
             }
             try sync(limit: limit)
             ctx.stderr("cgate: " + log.line)
@@ -412,14 +429,17 @@ struct RemoteRunner {
         private func sync(limit: Date) throws {
             for attempt in 0..<2 {
                 log.reset()
-                guard let list = FileList.build(worktree: project.worktree, envPatterns: envPatterns) else {
+                guard let list = FileList.build(worktree: project.worktree, envPatterns: envPatterns,
+                                                ignoredEnv: config.envFiles) else {
                     throw Failure.failed("can't list the files of \(project.worktree)")
                 }
-                let old = FileList.split(try callRaw(RemoteScripts.manifest(workspace: project.workspace), until: limit, stoppable: true))
-                try call(RemoteScripts.applyManifest(workspace: project.workspace, removed: list.removed(from: old),
+                let old = FileList.split(try callRaw(RemoteScripts.manifest(workspace: project.workspace, job: id), until: limit, stoppable: true))
+                try call(RemoteScripts.applyManifest(workspace: project.workspace, job: id, removed: list.removed(from: old),
                                                      files: list.manifest), until: limit)
                 var ok = true
                 for (files, flags) in [(list.files, "-rlpt"), (list.linkedEnv, "-Lpt")] where !files.isEmpty {
+                    // This process may have been frozen, and the job stopped meanwhile.
+                    try call(RemoteScripts.checkOwner(workspace: project.workspace, job: id), until: limit)
                     switch try rsync([flags, "--from0", "--files-from=-", project.worktree + "/",
                                       "\(worker.sshHost):offload/\(project.workspace)/src/"], files,
                                      cancelled: { monitor.cause != nil || Date() >= limit }) {
@@ -431,7 +451,7 @@ struct RemoteRunner {
                 }
                 let env = list.env + list.linkedEnv
                 if ok || attempt == 1, !env.isEmpty {
-                    try call(RemoteScripts.protect(workspace: project.workspace, files: env), until: limit)
+                    try call(RemoteScripts.protect(workspace: project.workspace, job: id, files: env), until: limit)
                 }
                 if ok { return }
             }
@@ -513,6 +533,9 @@ struct RemoteRunner {
                 guard let s = try? call(RemoteScripts.inspect(workspace: project.workspace, job: id),
                                         until: Date().addingTimeInterval(30), stoppable: false) else { return nil }
                 switch s["state"] {
+                case "missing"? where s["removed"] == "1":
+                    let clean = teardown(tries: 2)
+                    return .done(monitor.cause.map { stopped($0, clean: clean) } ?? removed(clean: clean))
                 case "exited"?, "dead"?:
                     if complete { return .done(finish(s)) }
                     found()
@@ -560,10 +583,10 @@ struct RemoteRunner {
         /// The container has ended. Only its own marks say why: a stop request may have come after
         /// the command ended by itself (e.g. while the Mac slept, or during the steps below).
         private func finish(_ s: [String: String]) -> Int32 {
-            let cause = s["stopped"] == "1" ? monitor.cause : nil
-            if cause == nil { fetchArtifacts() }
+            let wasStopped = s["stopped"] == "1"
+            if !wasStopped { fetchArtifacts() }
             let clean = teardown(tries: 3)
-            if let cause { return stopped(cause, clean: clean) }
+            if wasStopped { return monitor.cause.map { stopped($0, clean: clean) } ?? removed(clean: clean) }
             let code = s["code"].flatMap(Int32.init) ?? CgateExit.workerLost
             if s["expired"] == "1" {
                 monitor.release(exitCode: code, reason: clean ? .killed : .lost)
@@ -592,7 +615,13 @@ struct RemoteRunner {
             guard !config.artifacts.isEmpty else { return }
             Self.pruneArtifacts(remote.artifactsDir)
             let limit = Date().addingTimeInterval(600)
-            func interrupted() -> Bool { if case .signal? = monitor.cause { true } else { Date() >= limit } }
+            // Not by a gate level: the job is done. `cgate offload stop` frees the workspace, though.
+            func interrupted() -> Bool {
+                switch monitor.cause {
+                case .signal?, .gate(.userKill)?: true
+                default: Date() >= limit
+                }
+            }
             guard let found = try? callRaw(RemoteScripts.artifacts(workspace: project.workspace, paths: config.artifacts),
                                            until: Date().addingTimeInterval(60), stoppable: false) else {
                 return ctx.stderr("cgate: artifacts could not be fetched")
