@@ -116,5 +116,6 @@ sed -i '' 's/"value":0.5/"value":9999/' "$COMPUTEMANAGER_SUPPORT_DIR/offload.jso
 run --max 1m -- true 2>"$T/11.err"; rc=$?
 check "too little RAM: 80 (got $rc): $(cut -c1-70 "$T/11.err")" test $rc -eq 80
 
-[[ "$WS" =~ ^cme2e-[0-9a-f]{8}$ ]] && remote "rm -rf -- \"\${HOME:?}/offload/$WS\"; docker images -q --filter label=cgate=1 --filter 'reference=cgate:cme2e-*' | sort -u | xargs -r docker rmi -f >/dev/null"
+CACHE="cme2e-$(printf %s "$REPO/.git" | shasum -a 256 | cut -c1-8)"
+[[ "$WS $CACHE" =~ ^cme2e-[0-9a-f]{8}\ cme2e-[0-9a-f]{8}$ ]] && remote "rm -rf -- \"\${HOME:?}/offload/$WS\" \"\${HOME:?}/offload/.cache/$CACHE\"; docker images -q --filter label=cgate=1 --filter 'reference=cgate:cme2e-*' | sort -u | xargs -r docker rmi -f >/dev/null"
 finish
