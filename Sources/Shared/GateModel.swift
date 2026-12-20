@@ -56,6 +56,14 @@ public enum LeaseState: String, Codable, Sendable {
     case done
 }
 
+/// Progress of a worker job. Local jobs have none (= running).
+public enum LeasePhase: String, Codable, Sendable {
+    /// Sync, image build, services, setup. The walltime has not started; cgate enforces
+    /// `Defaults.offloadPrepareLimit`.
+    case preparing
+    case running
+}
+
 /// Why a job was asked to stop.
 public enum StopReason: String, Codable, Sendable {
     /// Declared max runtime exceeded (exit 77 when killed).
@@ -95,6 +103,11 @@ public struct Lease: Codable, Sendable, Equatable, Identifiable {
     public var agentId: String?
     /// From `AcquireRequest.label` (git folder + branch); nil from older cgate.
     public var label: String?
+    /// Worker the job runs on; nil = this Mac. Worker leases never count as local slots.
+    public var worker: String?
+    /// Workspace directory on the worker (`<project>-<hash>`); one lease per worker + workspace.
+    public var workspace: String?
+    public var phase: LeasePhase?
 
     public var id: UUID { jobId }
     /// Project name = last path component of cwd.
@@ -108,7 +121,8 @@ public struct Lease: Codable, Sendable, Equatable, Identifiable {
                 pid: Int32, pgid: Int32?, startedAt: Date, maxRuntimeSeconds: TimeInterval,
                 autoWrapped: Bool, messagingSocket: String? = nil, state: LeaseState = .running,
                 stopRequestedAt: Date? = nil, stopReason: StopReason? = nil, agentId: String? = nil,
-                label: String? = nil) {
+                label: String? = nil, worker: String? = nil, workspace: String? = nil,
+                phase: LeasePhase? = nil) {
         self.jobId = jobId
         self.sessionId = sessionId
         self.cwd = cwd
@@ -124,6 +138,9 @@ public struct Lease: Codable, Sendable, Equatable, Identifiable {
         self.stopReason = stopReason
         self.agentId = agentId
         self.label = label
+        self.worker = worker
+        self.workspace = workspace
+        self.phase = phase
     }
 }
 
@@ -247,6 +264,9 @@ public struct GateStatus: Codable, Sendable, Equatable {
     public var nextSlotETA: Date?
     public var pendingNotices: [PendingNotice]
     public var settings: GateSettings
+
+    /// Leases holding a slot on this Mac.
+    public var localLeases: [Lease] { leases.filter { $0.worker == nil } }
 
     public init(level: GateLevel, slots: Int, effectiveSlots: Int, leases: [Lease],
                 tickets: [TicketInfo], heldSlot: HeldSlot?, nextSlotETA: Date?,

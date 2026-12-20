@@ -21,6 +21,10 @@ public enum CgateExit {
     public static let stoppedByUser: Int32 = 78
     /// Ticket expired / unknown (`wait`, `run --ticket`).
     public static let ticketExpired: Int32 = 79
+    /// `run --on`: the worker can't take the job or preparing it failed; the command did not run.
+    public static let workerUnavailable: Int32 = 80
+    /// `run --on`: contact to the worker lost for good; the result is unknown.
+    public static let workerLost: Int32 = 81
     /// `run`: child could not be spawned (EX_SOFTWARE). Release reason `spawnFailed`.
     public static let spawnFailed: Int32 = 70
     /// `run`: cgate interrupted (SIGINT/SIGTERM forwarded to the child) = 128 + SIGINT.
@@ -74,6 +78,27 @@ public enum CgateMessage {
         "Slot ready for ticket \(ticket) — claim within \(human(heldUntil.timeIntervalSince(now))) with "
             + "`cgate run --ticket \(ticket) --max <est> -- '<cmd>'`, held until \(clock(heldUntil))."
     }
+
+    // MARK: Offload
+
+    /// Exit 80.
+    public static func workerUnavailable(_ worker: String, _ reason: String) -> String {
+        "worker \(worker) unavailable: \(reason). The command did not run. "
+            + "Use `cgate run --local …` to run it on this Mac, or add --wait to wait for the worker"
+    }
+
+    /// Exit 80: sync, image, services, setup or before failed.
+    public static func prepareFailed(_ worker: String, _ reason: String) -> String {
+        "offload to \(worker) failed while preparing: \(reason). The command did not run"
+    }
+
+    /// Exit 81.
+    public static func workerLost(_ worker: String) -> String {
+        "lost contact to \(worker); the result is unknown. The worker stops the job at its time limit"
+    }
+
+    public static let appTooOld = "Compute Manager is too old for offloading; update the app"
+    public static let appNotRunning = "Compute Manager is not running"
 
     // MARK: Stop notices (delivered once via the `"*"` hook, AGENT-5)
 

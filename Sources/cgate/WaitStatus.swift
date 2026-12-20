@@ -31,14 +31,15 @@ enum Waiter {
 /// `cgate status` (AGENT-9).
 enum StatusCommand {
     static func render(_ s: GateStatus, now: Date = Date()) -> String {
-        var out = ["gate \(s.level.rawValue), slots \(s.leases.count)/\(s.effectiveSlots)"
+        var out = ["gate \(s.level.rawValue), slots \(s.localLeases.count)/\(s.effectiveSlots)"
             + (s.nextSlotETA.map { ", next slot \(CgateMessage.latest($0))" } ?? "")
             + (s.settings.niceness.map { ", nice \($0)" } ?? "")]
         for l in s.leases {
             let elapsed = DurationFormat.format(max(0, now.timeIntervalSince(l.startedAt)))
             let cmd = l.command.count <= 60 ? l.command : String(l.command.prefix(59)) + "…"
             out.append("  \(l.displayName) [\(l.sessionId.prefix(8))] \(elapsed)/\(DurationFormat.format(l.maxRuntimeSeconds)) "
-                + "\(l.state.rawValue)  \(cmd)")
+                + "\(l.phase == .preparing && l.state == .running ? "preparing" : l.state.rawValue)"
+                + (l.worker.map { " on \($0)" } ?? "") + "  \(cmd)")
         }
         for t in s.tickets {
             let held = s.heldSlot?.ticketId == t.id ? " held until \(CgateMessage.clock(s.heldSlot?.until))" : ""

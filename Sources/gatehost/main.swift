@@ -4,6 +4,7 @@
 //       Hosts GateService on <path>. Logs every request ("req <json>") and every status change
 //       ("status <json>") to stdout. Without --push, notices are NOT pushed to Claude Code
 //       messaging sockets (hook delivery only).
+//       Workers come from offload.json in COMPUTEMANAGER_SUPPORT_DIR.
 //   gatehost ctl --socket <path> status | setGate <level> [slots] | killJob <uuid> [soft] | meeting
 //       Sends one request, prints the reply body as JSON.
 #if DEBUG
@@ -49,7 +50,8 @@ case "serve":
     let push = flag("--push")
     let service = GateService(settings: settings, level: level, clock: { Date() },
                               isAlive: GateService.pidAlive, pusher: push ? .live : .none,
-                              pollWindow: Defaults.waitTicketPollWindow, autoTick: true)
+                              pollWindow: Defaults.waitTicketPollWindow, autoTick: true,
+                              offload: { try OffloadSettings.load(path: Paths.offloadFile) })
     service.onChange = { out("status " + json($0)) }
     let server = GateServer(path: socket) { req, _ in
         out("req " + json(Request(req)))

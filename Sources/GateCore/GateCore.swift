@@ -37,14 +37,23 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
     /// Process start time (identity check against pid reuse); nil if no such process.
     private let startTime: @Sendable (Int32) -> UInt64?
     private let pusher: NoticePusher
+    /// Reads offload.json; called for every worker acquire, so edits apply at once.
+    private let offload: @Sendable () throws -> OffloadSettings
+    /// Runs a script on a worker; true = done.
+    private let runOnWorker: @Sendable (Worker, RemoteScript) -> Bool
+    private let workerRetry: TimeInterval
     private let pollWindow: TimeInterval
     private let pollStep: TimeInterval
     private let notifyQueue = DispatchQueue(label: "computemanager.gate.onChange")
     private let pushQueue = DispatchQueue(label: "computemanager.gate.push")
+    private let workerQueue = DispatchQueue(label: "computemanager.gate.worker", attributes: .concurrent)
+    /// Uptime of the next daily worker cleanup (tick queue only).
+    private var nextCleanup = ProcessInfo.processInfo.systemUptime + 300
 
-    public convenience init(settings: GateSettings, level: GateLevel) {
+    public convenience init(settings: GateSettings, level: GateLevel,
+                            offload: @escaping @Sendable () throws -> OffloadSettings = { OffloadSettings() }) {
         self.init(settings: settings, level: level, clock: { Date() }, isAlive: Self.pidAlive,
-                  pusher: .live, pollWindow: Defaults.waitTicketPollWindow, autoTick: true)
+                  pusher: .live, pollWindow: Defaults.waitTicketPollWindow, autoTick: true, offload: offload)
     }
 
     /// Test/DI initializer.
@@ -54,7 +63,12 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
          signalGroup: @escaping @Sendable (Int32, Int32) -> Int32 = { kill(-$0, $1) },
          killGrace: TimeInterval = Defaults.killGrace,
          isStopped: @escaping @Sendable (Int32) -> Bool = GateService.pidStopped,
-         startTime: @escaping @Sendable (Int32) -> UInt64? = GateService.pidStartTime) {
+         startTime: @escaping @Sendable (Int32) -> UInt64? = GateService.pidStartTime,
+         offload: @escaping @Sendable () throws -> OffloadSettings = { OffloadSettings() },
+         runOnWorker: @escaping @Sendable (Worker, RemoteScript) -> Bool = {
+             RemoteShell().run($1, on: $0, timeout: 120)?.code == 0
+         },
+         workerRetry: TimeInterval = 15) {
         machine = GateMachine(settings: settings, level: level)
         self.clock = clock
         self.isAlive = isAlive
@@ -62,6 +76,9 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
         self.killGrace = killGrace
         self.isStopped = isStopped
         self.startTime = startTime
+        self.offload = offload
+        self.runOnWorker = runOnWorker
+        self.workerRetry = workerRetry
         self.pusher = pusher
         self.pollWindow = pollWindow
         self.pollStep = pollStep
@@ -77,6 +94,24 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
 
     public func handle(_ request: GateRequest) async -> Result<GateReply, WireError> {
         switch request {
+        case .acquire(let r) where r.worker != nil && r.reattach == nil:
+            do {
+                let settings = try offload()
+                return .success(.acquire(mutate { m, now in
+                    m.offload = settings
+                    return m.acquire(r, now: now)
+                }))
+            } catch {
+                return .success(.acquire(.workerUnavailable(reason: "offload.json can't be read", retry: false)))
+            }
+        case .offloadStatus:
+            let leases = mutate { m, _ in m.leases.filter { $0.worker != nil } }
+            do {
+                return .success(.offloadStatus(OffloadStatus(settings: try offload(), leases: leases)))
+            } catch {
+                return .success(.offloadStatus(OffloadStatus(settings: OffloadSettings(enabled: false),
+                                                             problem: "offload.json can't be read: \(error)", leases: leases)))
+            }
         case .acquire(let r):
             return .success(.acquire(mutate { $0.acquire(r, now: $1) }))
         case .release(let r):
@@ -177,6 +212,10 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
             if slept { m.touchAll(now: now) }  // nobody could heartbeat while asleep
             m.advance(now: now)
         }
+        if up >= nextCleanup {
+            nextCleanup = up + 86400
+            cleanUpWorkers()
+        }
         let due: [Int32]? = lock.withLock {
             let now = clock()
             guard now.timeIntervalSince(lastReap) >= Defaults.reaperInterval else { return nil }
@@ -188,6 +227,32 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
         let stopped = Set(pids.filter { !dead.contains($0) && isStopped($0) })
         let gone = mutate { $0.reap(dead: dead, stopped: stopped, now: $1) }
         killGroups(gone.compactMap(\.pgid))
+        stopOnWorkers(gone)
+    }
+
+    /// Containers of reaped worker leases (their cgate is gone). Tries a few times; the watchdog
+    /// on the worker is the backstop.
+    private func stopOnWorkers(_ gone: [Lease]) {
+        let gone = gone.filter { $0.worker != nil }
+        guard !gone.isEmpty, let workers = try? offload().workers else { return }
+        for l in gone {
+            guard let w = workers.first(where: { $0.name == l.worker }), let ws = l.workspace else { continue }
+            let script = RemoteScripts.teardown(workspace: ws, job: l.jobId)
+            workerQueue.async { [runOnWorker, workerRetry] in
+                for attempt in 0..<4 {
+                    if attempt > 0 { Thread.sleep(forTimeInterval: workerRetry) }
+                    if runOnWorker(w, script) { return }
+                }
+            }
+        }
+    }
+
+    /// Once a day: old workspaces (with their env files) go even if nothing is offloaded any more.
+    private func cleanUpWorkers() {
+        guard let s = try? offload() else { return }
+        for w in s.workers where w.problem == nil {
+            workerQueue.async { [runOnWorker] in _ = runOnWorker(w, RemoteScripts.cleanup(all: false)) }
+        }
     }
 
     /// Orphaned process groups of reaped leases: SIGTERM, SIGKILL after `killGrace` if the group

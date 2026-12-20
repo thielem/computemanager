@@ -33,7 +33,8 @@ enum AppRuntime {
     static let model: AppModel = {
         let store = GateStore.standard
         let snap = store.load()
-        let service = GateService(settings: snap.settings, level: snap.level)
+        let service = GateService(settings: snap.settings, level: snap.level,
+                                  offload: { try OffloadSettings.load(path: Paths.offloadFile) })
         backend = service
         let initial = GateStatus.initial(settings: snap.settings, level: snap.level)
         #if DEBUG
