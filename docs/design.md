@@ -321,7 +321,7 @@ docs/                design.md, CONTRIBUTING.md, RELEASING.md, claude-md-snippet
 
 ## 11. Open decisions
 
-Offload (§12, draft): see §12.12. Otherwise none open.
+None open. Offload decisions: §12.12.
 
 ### Resolved
 
@@ -361,12 +361,14 @@ Measured on 2026-12-20:
 | OFF-3 | Worker leases never use local slots and don't count in local ticket ETAs | M |
 | OFF-10 | Availability rules per worker, each editable and switchable; ALL enabled ones must pass (§12.3) | M |
 | OFF-11 | Worker slots always apply. Unreachable worker or stale metrics = unavailable | M |
-| OFF-12 | Offer rules, each editable and switchable; ANY enabled one is enough (§12.3) | M |
+| OFF-12 | Offer rules, each editable and switchable. A rule holds one or more conditions: ALL conditions of a rule must be true, ANY enabled rule is enough (§12.3) | M |
 | OFF-13 | CPU = measured utilisation averaged over 30 s, not load average | M |
 | OFF-14 | The hook reads cached values only; it never opens an SSH connection | M |
+| OFF-15 | Default offer rule: Mac CPU above 50 % AND worker CPU lower than Mac CPU. All other rules start switched off | M |
 | OFF-20 | Offer via hook deny; the agent answers with `--on <worker>` or `--local` (§12.4) | M |
 | OFF-21 | Never offer for the never-offload patterns or for local-only projects | M |
 | OFF-22 | Never fall back to the Mac silently: worker unavailable → exit 80, the agent decides | M |
+| OFF-23 | Gate off at any level, including "No more" and Meeting, also blocks new jobs on workers | M |
 | OFF-30 | One-way sync into a cgate-owned directory per worktree, including ignored env files (§12.5) | M |
 | OFF-31 | One run at a time per worktree and worker | M |
 | OFF-32 | Clean up old workspaces, only ones cgate created | M |
@@ -387,17 +389,28 @@ Availability (per worker, all enabled rules must pass):
 | Rule | Default | On | Note |
 |---|---|---|---|
 | CPU below | 50 % | yes | |
-| Free RAM at least | 3 GB | yes | `MemAvailable`. Must also cover the job's RAM limit, even if the rule is off |
+| Free RAM at least | 4 GB | yes | `MemAvailable`. Must also cover the job's RAM limit, even if the rule is off. ubuntu1 had 3.7 GiB when measured, so it would currently count as unavailable |
 | Free disk at least | 8 GB | yes | Filesystems of `~/offload` and the Docker root. 10 GB would probably fail after the first image is built |
 | Slots | 1 | always | |
 
-Offer (any enabled rule is enough; the worker must also be available):
+Offer (all conditions of a rule must be true, any enabled rule is enough; the worker must also be available):
 
-| Rule | Default | On | Note |
-|---|---|---|---|
-| Mac CPU above | 70 % | yes | |
-| No free local slot | — | yes | Gate on, all slots leased or held, or tickets queued |
-| Worker CPU lower than Mac CPU by at least | 20 points | no | On its own it also asks when the Mac is nearly idle (30 % vs. 5 %) |
+| Rule | Conditions | On |
+|---|---|---|
+| Mac busy, worker lower (default) | Mac CPU above 50 % AND worker CPU lower than Mac CPU | yes |
+| Mac busy | Mac CPU above 50 % | no |
+| Worker lower | Worker CPU lower than Mac CPU | no |
+| No free local slot | Gate on and all slots leased or held, or tickets queued | no |
+
+| Condition | Editable value |
+|---|---|
+| `macCpuAbove` | Percent, default 50 |
+| `workerCpuLower` | Minimum difference in points, default 0 = strictly lower |
+| `noFreeSlot` | — |
+
+Users can switch, edit, add and delete rules, and combine conditions. A rule without conditions is invalid and never matches. Conditions about a worker are checked per worker.
+
+With the defaults, a worker above 50 % CPU is never offered, even if the Mac is busier: the availability rule excludes it first.
 
 Several available workers → offer the one with the lowest CPU.
 
@@ -484,7 +497,7 @@ The second place is needed: a committed file only exists on branches that alread
 | `before` | Commands before every run, e.g. migrations |
 | `env` | Plain values. Secrets belong in env files |
 | `caches` | `{name: container path}` |
-| `services` | `{name: {image, env, memory, readyCommand}}`, reachable by name on a private network, fresh for every run |
+| `services` | `{name: {image, env, cpus, memory, readyCommand}}`, reachable by name on a private network, fresh for every run |
 | `artifacts` | Paths to fetch after the run |
 
 No free-form Docker options, host mounts or published ports. Unknown fields are an error.
@@ -501,8 +514,10 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 
 | Topic | Rule |
 |---|---|
-| Container | `--cpus` 6 and 3 GB RAM by default (per worker), no extra swap, process limit 2048, all capabilities dropped, `no-new-privileges`, runs as the SSH user's uid, own network |
+| Container | `--cpus` 6 and 4 GB RAM by default (per worker), no extra swap, process limit 2048, all capabilities dropped, `no-new-privileges`, runs as the SSH user's uid, own network |
 | RAM limit | Covers the whole job: services get their declared `memory`, the rest goes to the job container |
+| CPU limit | Also covers the whole job, split the same way |
+| Niceness | Not applied on workers; the CPU limit does that job |
 | Out of memory | Reported as such, with the container's exit code (137) |
 | Command | One argument = shell line via `sh -c`, several = argv, as for local runs. The Mac's environment is not passed on |
 | SSH drop | cgate reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace → exit 81 |
@@ -518,8 +533,9 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 
 | Record | Fields |
 |---|---|
-| OffloadSettings | enabled, offerRules, neverPatterns[], envPatterns[], workers[] |
-| OfferRules | macCpu {on, percent}, noFreeSlot {on}, cpuDifference {on, points} |
+| OffloadSettings | enabled, offerRules[] (OR), neverPatterns[], envPatterns[], workers[] |
+| OfferRule | id, name, on, conditions[] (AND) |
+| Condition | kind: `macCpuAbove` {percent}, `workerCpuLower` {points}, `noFreeSlot`. Unknown kind → the rule never matches and is kept on save |
 | Worker | id, name, sshHost, enabled, slots, cpus, memoryGB, availability {cpu, ram, disk: each {on, value}} |
 | ProjectAnswer | project id, never or askAgainAt, reason |
 | In memory | metrics per worker, recent offers |
@@ -543,26 +559,32 @@ Settings gets two tabs: General (today's content) and Offload.
 
 ```
 Offload                                            [on]
-Offer a worker when any of these applies
-  [x] Mac CPU above                                70 %
-  [x] No free slot on this Mac
-  [ ] Worker CPU lower than Mac by at least        20 points
+Offer a worker when any of these rules applies    [+] [-]
+  [x] Mac busy, worker lower
+        Mac CPU above                                50 %
+        and worker CPU lower than Mac by more than   0 points
+        [+ condition]
+  [ ] Mac busy
+        Mac CPU above                                50 %
+  [ ] Worker lower
+        Worker CPU lower than Mac by more than       0 points
+  [ ] No free slot on this Mac
 
 Workers                                           [+] [-]
-  ubuntu1      available · CPU 12 % · 3.7 GB · 12 GB free
+  ubuntu1      unavailable: 3.7 GB RAM free, needs 4 GB
     Enabled [x]   SSH host [ubuntu1]   [Test connection]
     Available only if all of these apply
       [x] CPU below                                50 %
-      [x] Free RAM at least                        3 GB
+      [x] Free RAM at least                        4 GB
       [x] Free disk at least                       8 GB
-    Slots 1    CPU limit 6    RAM limit 3 GB
+    Slots 1    CPU limit 6    RAM limit 4 GB
 
 Never offload   xcodebuild, xcrun, swift, docker
 Env files       .env*, *.env
 Projects        finara: set up · computemanager: local only  [Reset]
 ```
 
-An unavailable worker shows the failing rule, e.g. "unavailable: 2.1 GB RAM free, needs 3 GB".
+An unavailable worker shows the failing rule, as above. An available one shows its values, e.g. "available · CPU 12 % · 4.6 GB · 20 GB free".
 
 ### 12.9 Security
 
@@ -584,8 +606,9 @@ An unavailable worker shows the failing rule, e.g. "unavailable: 2.1 GB RAM free
 | Needs `.venv` with Python 3.13, plus Node 22 and pnpm 10 | Own Dockerfile; the existing images are separate and contain no test dependencies |
 | `check.sh` calls git only if `FINARA_DATABASE_URL` is unset | Works without `.git` |
 | No env file needed for these checks | `.keys.env` is ignored by git and matches the pattern, so it is copied where it exists |
+| ubuntu1 had 3.7 GiB RAM available, the job needs 4 GB | `--on` would exit 80. Free RAM on ubuntu1 before the pilot |
 | `--e2e` needs browsers, API and web server | Not in the pilot |
-| RAM use of `check.sh` is unknown | Measure first in M1; 3 GB including PostgreSQL is an assumption |
+| RAM use of `check.sh` is unknown | Measure first in M1; 4 GB including PostgreSQL is an assumption |
 
 Success: the same commit gives the same result on both machines, and run times are recorded for a first and a repeated run.
 
@@ -593,7 +616,7 @@ Success: the same commit gives the same result on both machines, and run times a
 
 | Area | Tests |
 |---|---|
-| Rules | Each rule on/off and at its limit, all vs. any, stale and missing metrics, injected clock |
+| Rules | Each rule on/off and each condition at its limit; AND inside a rule, OR between rules; difference 0 means strictly lower; empty rule and unknown condition never match; a fresh install has exactly the one default rule on; stale and missing metrics; injected clock |
 | Hook | Every row of §12.4, no repeat within 30 min, chains, leading `cd`, latency with a slow project lookup |
 | Gate | Worker leases don't affect local slots, holds or ETAs; gate levels; reattach; reap stops the container |
 | Protocol | Old and new JSON in both directions |
@@ -606,13 +629,15 @@ Success: the same commit gives the same result on both machines, and run times a
 | M2 | Metrics, availability and offer rules, hook offer, saved answers, skill text |
 | M3 | Settings tab, menu status |
 
-Before M1: free disk space on ubuntu1 (about 10 GB of Docker build cache is reclaimable) and commit the pending `nice` change, which touches the same files.
+Before M1: at least 4 GB of available RAM on ubuntu1, and enough free disk (clearing the unused Docker build cache was approved; result not recorded yet).
 
-### 12.12 Open decisions
+### 12.12 Decisions
 
-| # | Question | Recommended default |
+None open. Resolved by the user:
+
+| # | Question | Decision |
 |---|---|---|
-| O8 | Does "No more" / Meeting also block workers? | Yes: off means off. Alternative: allow workers, since they don't load the Mac |
-| O9 | Is the "worker CPU lower than Mac" rule on from the start? | No, it would ask very often |
-| O10 | May jobs use most of ubuntu1 (6 of 8 cores, 3 GB RAM)? | Yes, with one slot |
-| O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 3 workspaces |
+| O8 | Does "No more" / Meeting also block workers? | Yes, for new jobs |
+| O9 | When to offer by default | One rule: Mac CPU above 50 % and worker CPU lower. Other rules available, off |
+| O10 | Limit per job on ubuntu1 | 6 CPUs and 4 GB RAM including services, one slot. The free-RAM rule follows at 4 GB |
+| O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 3 per worker |
