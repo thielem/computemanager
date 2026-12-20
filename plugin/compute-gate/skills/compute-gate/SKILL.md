@@ -47,5 +47,10 @@ The user's machine has a limited number of slots for heavy runs. Respect it.
     Give `--max` generously: it counts from the start of the command, not the preparation.
   - **Exit 80:** the command did not run; stderr says why. Don't switch to this machine silently:
     use `--wait`, or decide for `--local` and say so.
+  - **To stop your job**, use `cgate offload stop` in its worktree (or `cgate offload stop <job id>`),
+    not just the end of the background task: otherwise its services can keep the workspace busy for
+    some minutes. The `cgate run` then ends with exit 78.
+  - **"The workspace of this worktree is in use by job …":** with `--wait` it continues by itself. Stop
+    that job with the command in the message only if it is yours or has already ended.
   - **Exit 81:** contact was lost and the result is unknown. It may have run; check before repeating.
 - `cgate status` shows slots, running jobs and the queue.

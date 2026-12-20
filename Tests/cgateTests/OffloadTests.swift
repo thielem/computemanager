@@ -10,6 +10,11 @@ private extension RemoteScripts {
         probe(keep: keep, minDisk: OffloadLimit(on: false, value: 8), meminfo: meminfo)
     }
     static func cleanup(all: Bool) -> RemoteScript { cleanup(all: all, minDisk: OffloadLimit(on: false, value: 8)) }
+    // Any job: these workspaces are not claimed.
+    static func manifest(workspace: String) -> RemoteScript { manifest(workspace: workspace, job: UUID()) }
+    static func applyManifest(workspace: String, removed: [String], files: [String]) -> RemoteScript {
+        applyManifest(workspace: workspace, job: UUID(), removed: removed, files: files)
+    }
 }
 
 private let simple = #"{"image":"img"}"#
@@ -782,9 +787,9 @@ private func workspaces(_ f: FakeWorker) throws -> Set<String> {
         }
         let job = UUID()
         #expect(claim("/a", job).out == "claimed=1\n")
-        #expect(claim("/a").out == "busy=1\n")
+        #expect(claim("/a").out.hasPrefix("busy=1\nholder=\(RemoteScripts.id(job))\nsince="))
         #expect(f.sh(RemoteScripts.teardown(workspace: "p-00000001", job: UUID())).code == 0)
-        #expect(claim("/a").out == "busy=1\n")  // another job's teardown doesn't free it
+        #expect(claim("/a").out.hasPrefix("busy=1\n"))  // another job's teardown doesn't free it
         #expect(f.sh(RemoteScripts.teardown(workspace: "p-00000001", job: job)).code == 0)
         #expect(claim("/b").code == 3)
         #expect(claim("/a").out == "claimed=1\n")

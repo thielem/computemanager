@@ -154,9 +154,15 @@ final class FakeWorker: Sendable {
           hold ps
           case "$*" in *CreatedAt*) cat "$T/old-containers" 2>/dev/null; exit 0;; esac
           label=; for a; do case "$a" in label=*) label=${a#label=};; esac; done
+          show() {
+            case "$*" in
+            *'"cgate.job"'*) sed -n 's/^cgate\.job=//p' "$d/labels";;
+            *'"cgate.workspace"'*) sed -n 's/^cgate\.workspace=//p' "$d/labels";;
+            *) basename "$d";; esac
+          }
           for d in "$S"/*; do
             [ -d "$d" ] && grep -qxF "$label" "$d/labels" || continue
-            case "$2" in -aq) basename "$d";; *) [ "$(cat "$d/status")" = running ] && basename "$d";; esac
+            case "$2" in -aq|-a) show "$*";; *) [ "$(cat "$d/status")" = running ] && show "$*";; esac
           done; true;;
         run|create)
           verb=$1; shift; detach=0; name=x; src=; labels=
@@ -185,7 +191,7 @@ final class FakeWorker: Sendable {
         stop) for last; do :; done; kill -TERM -- "-$(cat "$S/$last/pid")"; while [ ! -s "$S/$last/code" ]; do sleep 0.05; done;;
         inspect)
           for last; do :; done; d=$S/$last; [ -d "$d" ] || exit 1
-          case "$*" in *ExitCode*) echo "$(cat "$d/status") $(cat "$d/code" 2>/dev/null || echo 0) $([ -e "$T/oom" ] && echo true || echo false)";; *) cat "$d/status";; esac;;
+          case "$*" in *StartedAt*) echo "$(cat "$d/status") 2026-01-01T10:00:00.5Z 2026-01-01T10:05:00.5Z";; *ExitCode*) echo "$(cat "$d/status") $(cat "$d/code" 2>/dev/null || echo 0) $([ -e "$T/oom" ] && echo true || echo false)";; *) cat "$d/status";; esac;;
         logs)
           for last; do :; done; d=$S/$last
           if [ -e "$T/drop" ]; then

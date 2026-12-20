@@ -485,7 +485,7 @@ Interaction with slots and tickets:
 | Directories | Mount points and the working directory are created as the SSH user before the container exists; a symlink in such a path is followed only if it stays inside `src/` or `home/` |
 | `.git` | Not copied. In a linked worktree it is only a pointer to a Mac path |
 | Paths | `src/` is mounted at the same absolute path as on the Mac, so absolute paths into the worktree keep working |
-| One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks `active` and for a running container of that workspace |
+| One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks `active` and for a running container of that workspace. The refusal names what is known about the job there: its id, since when it is preparing or running, or when it ended and that it is being cleaned up, and the command to stop it. Details that aren't known are left out. With a lease they come from the app, else from `active` and the container, which 0.2.0 writes the same way |
 | Cleanup | Before each run and daily: remove workspaces unused for 7 days; then the least recently used until at most 5 are left, including the one the run is about to use; then more of them while disk space is low. finara alone has about 60 worktrees, at roughly 0.4 to 0.6 GB each |
 | Low disk | Less free than the worker's availability rule "Free disk at least" (default 8 GB) on the filesystem of `~/offload`. No separate setting: below this value the worker refuses the run anyway, so idle copies go exactly when they would block it. Rule switched off = no cleanup for disk space. Docker's own filesystem, if it is another one, doesn't count: deleting workspaces frees nothing there. If nothing idle is left and it is still too little, the run is refused as before (80) |
 | Never removed for count or space | Workspaces in use, and the one about to be used. One that a run claims while the cleanup is removing it is put back. So there can be more than 5 while several are in use |
@@ -539,6 +539,9 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | SSH drop | While preparing: exit 80, nothing ran; what is left is removed at once, or by the app if the worker stays away. While starting: cgate asks again until it knows; if the command turns out never to have started → 80. While running: it reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace + 90 s → a last try for 60 s, then exit 81 |
 | Soft stop | Notice only, as today |
 | Hard stop, kill, walltime, Ctrl-C | `docker stop -t 5`, retried while the worker is unreachable; exit codes 77 / 78 / 128+n as today. They are used only if the stop really ended the container (it leaves a mark on the worker); a job that ended by itself keeps its exit code. Stop not confirmed within about 3 min → exit 81 (Ctrl-C: 128+n). A second Ctrl-C leaves at once |
+| `cgate offload stop [<job id>]` | Without an id: the job of the current worktree and what earlier ones left there. With a complete id: that job, from anywhere (`cgate offload status` lists the ids of jobs with a lease). No patterns, no "all". A lease is asked to stop like with ✕ in the app, without a notice to the session; a live `cgate run` then has 20 s to end itself. After that everything with this job id is removed on the worker (container, services, network, `active`), so it also works when the job has ended, cgate is dead or frozen, or the app isn't running. Nothing there → says so, exit 0. Worker doesn't answer → exit 81, unknown. Other failures → 1 |
+| What a stopped `cgate run` does | Exit 78 with a message, also while preparing and with `--wait` (no new try). If only the worker knows of the stop, it learns it from the marks `stopped-<job>` and `.gone-<job>` (which then contains `stop`). A job that ended by itself before keeps its exit code |
+| Stop and the next run | Everything goes by job id, fixed at the start. cgate asks the app for leases before and after it looks at the worker; a job whose lease is new is left out. Scripts of a stopped run refuse to write once the workspace has another owner, and nobody deletes the `active` of another job or one that is about to expire |
 | Late scripts | A script goes on after its connection is lost. Teardown therefore leaves a mark `~/offload/.gone-<job>` (kept for an hour) first; a script that finds it creates nothing more and removes what it made |
 | Lost runs | If cgate can't confirm that a run is gone from the worker, it releases the lease as `lost` and the app keeps removing it for about 20 min; the watchdog is the backstop |
 | cgate dies | App reaps the lease and stops the container over SSH |
@@ -570,16 +573,17 @@ The app reads `offload.json` for every worker request, so edits apply at once. M
 
 GateCore changes: every use of `leases` for slots, holds and ETAs counts local leases only; `startedAt` moves once, when `phase` changes to running.
 
-CLI: `cgate run [--on <worker> | --local] …`, `cgate offload status | init | never [<reason>] | reset | cleanup`.
+CLI: `cgate run [--on <worker> | --local] …`, `cgate offload status | init | never [<reason>] | reset | stop [<job id>] | cleanup`.
 
 Known limits of M1:
 
 | Limit | Effect |
 |---|---|
 | The CPU rule needs metrics (M2) | `--on` checks RAM and disk only |
+| `cgate run` killed with SIGKILL during the copy | Its rsync can go on for a moment. After `cgate offload stop` it may still write files of the same worktree into `src/` |
 | 0 local slots with the gate on | Workers still take jobs; only the gate levels block them |
 | cgate and the app both die, and the job ends early | Its workspace counts as in use for about 5 more minutes |
-| A stop that arrives in the moment between creating and starting the container (fix in M2) | It finds nothing to stop, and cgate doesn't ask again. The time limit still ends the job |
+| A stop that arrives in the moment between creating and starting the container (fix in M2) | It finds nothing to stop, and cgate doesn't ask again. The time limit or `cgate offload stop` still ends the job |
 | A folder with files made by a job is replaced by a file of the same name in the worktree | Sync fails (80); `cgate offload cleanup --all` helps |
 
 ### 12.8 Settings UI

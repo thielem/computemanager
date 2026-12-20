@@ -10,7 +10,7 @@ import Shared
 ///   cgate slots <n>
 ///   cgate fan auto|performance|max
 ///   cgate nice off|<0-19>
-///   cgate offload status|init [--repo]|never [<reason>]|reset|cleanup [--all]
+///   cgate offload status|init [--repo]|never [<reason>]|reset|stop [<job id>]|cleanup [--all]
 enum Command: Equatable {
     case run(RunOptions)
     case wait(ticket: String)
@@ -50,12 +50,15 @@ enum CLI {
                cgate fan auto|performance|max
                cgate nice off|<0-19>
                cgate offload status | init [--repo] | never [<reason>] | reset | cleanup [--all]
+               cgate offload stop [<job id>]
         dur: 90s, 15m, 1h, 1h30m (bare number = minutes)
         --wait: when busy, wait for the slot and run (default: exit 75 with a ticket)
         nice: run jobs at lower CPU priority (10 recommended, 19 lowest); off = unchanged
         --on: run in a container on a worker. The worktree is copied there; changes are not copied
         back. Put redirections outside the quotes. Exit 80 = did not run, 81 = contact lost
         --local: run on this Mac (default)
+        offload stop: stop the worker job of this worktree (or the one with this id) and free its
+        workspace, also if only leftovers of an ended job remain. Exit 81 = contact lost, unknown
         exit code = last command of a pipeline: don't pipe into tail/head; redirect
         (> /tmp/x.log 2>&1) and read the file afterwards
         """
@@ -142,9 +145,15 @@ enum CLI {
         case "status"? where rest.isEmpty: return .status
         case "reset"? where rest.isEmpty: return .reset
         case "init"?: return .initialize(repo: try flag("--repo"))
+        case "stop"? where rest.isEmpty: return .stop(job: nil)
+        case "stop"?:
+            guard rest.count == 1, let id = UUID(uuidString: rest[0]) else {
+                throw UsageError(description: "offload stop takes one complete job id, or nothing for this worktree")
+            }
+            return .stop(job: id)
         case "cleanup"?: return .cleanup(all: try flag("--all"))
         case "never"?: return .never(reason: rest.isEmpty ? nil : rest.joined(separator: " "))
-        default: throw UsageError(description: "offload requires status|init|never|reset|cleanup")
+        default: throw UsageError(description: "offload requires status|init|never|reset|stop|cleanup")
         }
     }
 

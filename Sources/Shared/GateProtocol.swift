@@ -194,9 +194,13 @@ public struct KillJobRequest: Codable, Sendable, Equatable {
     public var jobId: UUID
     /// true → soft stop of this job only (notice, no signal). nil/false → hard kill (old behaviour).
     public var soft: Bool?
-    public init(jobId: UUID, soft: Bool? = nil) {
+    /// true → no notice to the job's session (`cgate offload stop`: often the agent itself; the
+    /// message and exit code of its `cgate run` tell it). An older app ignores this.
+    public var quiet: Bool?
+    public init(jobId: UUID, soft: Bool? = nil, quiet: Bool? = nil) {
         self.jobId = jobId
         self.soft = soft
+        self.quiet = quiet
     }
 }
 

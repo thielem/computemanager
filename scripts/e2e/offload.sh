@@ -226,6 +226,30 @@ kill -TERM "$(pgrep -P $P -x cgate || echo $P)"; wait $P; rc=$?
 cp "$T/config" .cgate.json
 check "SIGTERM: 143, container gone (got $rc)" test "$rc $(jobs_there)" = "143 $before"
 
+echo "-- cgate offload stop: a running job, then what is left of an ended one"
+ON=p run --max 5m -- 'sleep 300' >"$T/s1.out" 2>"$T/s1.err" & P=$!
+wait_running "$T/s1.err"
+iso cgate offload stop >"$T/s1.stop" 2>&1; rc=$?
+wait $P; code=$?
+check "job stopped (got $rc): $(cat "$T/s1.stop")" test "$rc $(jobs_there)" = "0 $before"
+check "its cgate run ends with 78 and says why (got $code)" bash -c "[[ $code -eq 78 ]] && grep -q 'cgate offload stop' '$T/s1.err'"
+iso cgate offload stop >"$T/s2.stop" 2>&1; rc=$?
+check "nothing to stop is no error (got $rc)" bash -c "[[ $rc -eq 0 ]] && grep -q 'nothing to stop' '$T/s2.stop'"
+echo "{$PG}" >.cgate.json
+ON=p run --max 5m -- 'sleep 2; exit 3' >"$T/s3.out" 2>"$T/s3.err" & P=$!
+wait_running "$T/s3.err"; note_volumes "$WS"
+kill -9 "$(pgrep -P $P -x cgate || echo $P)" "$HOST_PID"; wait $P 2>/dev/null; HOST_PID=""; rm -f "$SOCK"
+sleep 4; start_host --slots 1 --grace 10
+cp "$T/config" .cgate.json
+run --max 1m -- 'echo next' >"$T/s4.out" 2>"$T/s4.err" & P=$!
+for _ in $(seq 100); do has "$T/s4.err" 'in use by job' && break; sleep 0.3; done
+check "the next run says who has the workspace: $(grep -o 'in use by job.*' "$T/s4.err" | cut -c1-90)" has "$T/s4.err" 'in use by job [0-9a-f-]{36}, which ended at [0-9:]+ and is being cleaned up .*cgate offload stop'
+J=$(grep -oE 'offload stop [0-9a-f-]{36}' "$T/s4.err" | head -1 | cut -d' ' -f3)
+start=$(date +%s); iso cgate offload stop "$J" >"$T/s4.stop" 2>&1; rc=$?
+wait $P; code=$?
+check "freed at once, the waiting run starts (got $rc, $code, $(( $(date +%s) - start ))s): $(cat "$T/s4.stop")" test "$rc $code $(cat "$T/s4.out")" = "0 0 next"
+check "nothing left" test "$(jobs_there)" = "$before"
+
 echo "-- cgate frozen past the time limit (as if the Mac slept), the job ended by itself"
 run --max 5s -- 'sleep 2; echo done; exit 6' >"$T/5b.out" 2>"$T/5b.err" & P=$!
 wait_running "$T/5b.err"

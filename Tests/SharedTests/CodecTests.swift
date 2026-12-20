@@ -59,6 +59,7 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
             .meeting,
             .killJob(KillJobRequest(jobId: UUID())),
             .killJob(KillJobRequest(jobId: UUID(), soft: true)),
+            .killJob(KillJobRequest(jobId: UUID(), quiet: true)),
             .setSettings(GateSettings(slots: 3, patterns: ["make"], defaultMaxRuntimeSeconds: 60,
                                       maxRuntimeCapSeconds: 120)),
             .acquire(AcquireRequest(sessionId: "s", cwd: "/p", command: "make", pid: 10, pgid: 11,

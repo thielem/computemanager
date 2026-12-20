@@ -97,6 +97,28 @@ public enum CgateMessage {
         "offload to \(worker) failed while preparing: \(reason). The command did not run"
     }
 
+    /// Reason of a `workerUnavailable`. Only what is known; the text must not change from one try
+    /// to the next (`--wait` prints it again when it does).
+    public static func workspaceInUse(_ h: WorkspaceHolder?) -> String {
+        guard let h else { return "the workspace of this worktree is in use" }
+        let at = h.since.map { " \(clock($0))" }
+        let what = switch h.state {
+        case .preparing?: ", preparing" + (at.map { " since" + $0 } ?? "")
+        case .running?: ", running" + (at.map { " since" + $0 } ?? "")
+        case .stopping?: ", being stopped" + (at.map { " since" + $0 } ?? "")
+        case .ended?: ", which ended" + (at.map { " at" + $0 } ?? "") + " and is being cleaned up"
+        case nil: at.map { ", since" + $0 } ?? ""
+        }
+        let id = RemoteScripts.id(h.job)
+        return "the workspace of this worktree is in use by job \(id)\(what) "
+            + "(\(h.state == .ended ? "free it now" : "stop it"): `cgate offload stop \(id)`)"
+    }
+
+    /// Exit 78: ended by `cgate offload stop` or the ✕ in the app.
+    public static func jobStopped(_ worker: String) -> String {
+        "stopped: the job on \(worker) was ended with `cgate offload stop` or in Compute Manager. It has no result"
+    }
+
     /// Exit 81.
     public static func workerLost(_ worker: String) -> String {
         "lost contact to \(worker); the result is unknown. The worker stops the job at its time limit"
@@ -154,6 +176,33 @@ public enum CgateMessage {
 
     static func shorten(_ s: String, max: Int = 60) -> String {
         s.count <= max ? s : String(s.prefix(max - 1)) + "…"
+    }
+}
+
+/// The job that has a workspace on a worker. nil = not known.
+public struct WorkspaceHolder: Equatable, Sendable {
+    public enum State: Sendable { case preparing, running, stopping, ended }
+    public var job: UUID
+    public var state: State?
+    /// Start of the command, its end (`ended`), else when the state or the claim began.
+    public var since: Date?
+
+    public init(job: UUID, state: State? = nil, since: Date? = nil) {
+        (self.job, self.state, self.since) = (job, state, since)
+    }
+
+    /// From the output of `RemoteScripts.claim` when the workspace is busy.
+    public init?(_ o: [String: String]) {
+        guard let job = o["holder"].flatMap(UUID.init(uuidString:)) else { return nil }
+        let state: State? = switch o["holder_state"] { case "running": .running; case "ended": .ended; default: nil }
+        self.init(job: job, state: state, since: o["since"].flatMap(Self.date))
+    }
+
+    /// Epoch seconds, or Docker's UTC time with fractions (`0001-…` = never).
+    static func date(_ s: String) -> Date? {
+        if let t = TimeInterval(s) { return t > 0 ? Date(timeIntervalSince1970: t) : nil }
+        guard s.hasSuffix("Z"), !s.hasPrefix("0001"), s.count >= 20 else { return nil }
+        return ISO8601DateFormatter().date(from: s.prefix(19) + "Z")
     }
 }
 
