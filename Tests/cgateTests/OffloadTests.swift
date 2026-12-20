@@ -133,6 +133,39 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
         #expect(!FileManager.default.fileExists(atPath: f.dir + "/ran"))
     }
 
+    private static let noisy = "for i in $(seq 1 200); do echo out $i; echo err $i >&2; done; cat .env"
+
+    /// One line per step; nothing of what the steps printed. The job's own output is unchanged.
+    @Test func preparingIsQuiet() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(#"{"image":"img","setup":[{"run":"\#(Self.noisy)"}],"before":["\#(Self.noisy)","\#(Self.noisy)"]}"#)
+        try f.put(".env", "SECRET=hush"); try f.put("a", "a")
+        func go() async -> (steps: [String], out: String, err: String) {
+            let (out, err) = (Lines(), Lines()), before = h.stderr.all.count
+            let (c, r) = (runCtx(h, f), f.remote(out: out, err: err))
+            #expect(await offPool { RemoteRunner.run(on("echo one; echo two >&2"), on: "w1", c, r) } == 0)
+            let steps = h.stderr.all.dropFirst(before).map { $0.replacingOccurrences(of: #"[0-9.]+s\b"#, with: "T", options: .regularExpression) }
+            return (steps, lines(out), lines(err))
+        }
+        let first = await go(), second = await go()
+        let rest = ["cgate: before T", "cgate: start T", "cgate: running on w1 (prepared in T)"]
+        #expect(first.steps == ["cgate: sync T", "cgate: image T", "cgate: setup T"] + rest)
+        #expect(second.steps == ["cgate: sync T", "cgate: image T", "cgate: setup T (1 of 1 unchanged)"] + rest)
+        for r in [first, second] { #expect(r.out == "one\n" && r.err == "two\n") }
+    }
+
+    @Test func failedStepShowsItsEnd() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(#"{"image":"img","before":["echo early","for i in $(seq 1 200); do echo line $i; done; echo the cause >&2; exit 4"]}"#)
+        try f.put("a", "a")
+        let err = Lines(), (c, r) = (runCtx(h, f), f.remote(out: Lines(), err: err))
+        #expect(await offPool { RemoteRunner.run(on("true"), on: "w1", c, r) } == 80)
+        let shown = lines(err).split(separator: "\n")
+        #expect(shown.count == StepLog.maxLines && shown.first == "line 162" && shown.last == "the cause")
+        #expect(h.stderr.all.contains { $0.hasPrefix("cgate: before ") && $0.hasSuffix("failed; last 40 of 201 lines of this step:") })
+        #expect(h.stderr.all.last?.contains("before step 2 failed (exit 4)") == true)
+    }
+
     @Test func waitTriesAgain() async throws {
         let (f, h) = (try FakeWorker(), try offloadHarness())
         try f.config(simple); try f.put("a", "a"); f.touch("down")
@@ -622,6 +655,22 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
         #expect(LogStream.since(l, LogStream()) == "2026-01-01T00:00:01Z")
         var plain = LogStream()
         #expect(plain.feed(Data("Error response from daemon: something went wrong here\n".utf8)).count == 54)
+    }
+
+    @Test func stepLogIsCapped() {
+        let l = StepLog()
+        l.begin("image")
+        #expect(l.tail == nil && l.line.hasPrefix("image 0."))
+        for i in 0..<5000 { l.add(Data("\(i) \(String(repeating: "x", count: 500))\n".utf8)) }
+        let t = l.tail
+        #expect(t?.total == 5000 && (t?.text.count ?? 0) <= StepLog.maxBytes + 1)
+        #expect(t.map { String(decoding: $0.text, as: UTF8.self).hasPrefix("49") } == true)
+        l.reset()
+        l.add(Data(String(repeating: "ü", count: 10000).utf8))  // one endless line, cut between characters
+        #expect(l.tail.map { String(decoding: $0.text, as: UTF8.self).allSatisfy { $0 == "ü" || $0 == "\n" } } == true)
+        l.reset()
+        #expect(l.tail == nil)
+        #expect(StepLog.duration(61) == DurationFormat.format(61))
     }
 
     @Test func fileSelection() {

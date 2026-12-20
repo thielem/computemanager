@@ -234,9 +234,13 @@ struct RemoteRunner {
         let envPatterns: [String]
         let monitor: LeaseMonitor
         private let progress = Progress()
+        private let log = StepLog()
 
         /// There may be something of this run on the worker.
-        private final class Progress { var claimed = false }
+        private final class Progress {
+            var claimed = false
+            var preparing = true
+        }
 
         init(runner: RemoteRunner, project: Project, config: ProjectConfig, dockerfile: String?, worker: Worker,
              id: UUID, max: TimeInterval, grace: TimeInterval, envPatterns: [String], monitor: LeaseMonitor) {
@@ -260,12 +264,16 @@ struct RemoteRunner {
             let limit = began.addingTimeInterval(remote.prepareLimit)
             let started: Bool
             do {
-                started = try start(try prepare(limit: limit))
+                let spec = try prepare(limit: limit)
+                log.begin("start")
+                started = try start(spec)
             } catch {
                 return giveUp(error as? Failure ?? .failed("\(error)"))
             }
+            progress.preparing = false
             if started {
                 monitor.running()
+                ctx.stderr("cgate: " + log.line)
                 ctx.stderr("cgate: running on \(worker.name) (prepared in \(DurationFormat.format(Date().timeIntervalSince(began))))")
             }
             return follow(started: started)
@@ -274,6 +282,7 @@ struct RemoteRunner {
         /// Nothing ran. If the worker can't be cleaned up now, the app goes on trying: otherwise the
         /// worktree would stay blocked until the prepare limit.
         private func giveUp(_ f: Failure) -> Attempt {
+            showFailedStep(f)
             let clean = !progress.claimed || teardown(tries: 2)
             switch f {
             case .stopped:
@@ -291,6 +300,19 @@ struct RemoteRunner {
             }
         }
 
+        /// The end of the failed step's output. Not after a stop, nor for every try of `--wait`.
+        private func showFailedStep(_ f: Failure) {
+            switch f {
+            case .stopped where monitor.cause != nil: return
+            case .unavailable where runner.options.wait: return
+            default: break
+            }
+            guard let t = log.tail else { return }
+            ctx.stderr("cgate: \(log.line), failed; "
+                + (t.lines < t.total ? "last \(t.lines) of \(t.total) lines" : "output") + " of this step:")
+            remote.rawStderr(t.text)
+        }
+
         private func stopped(_ c: StopCause, clean: Bool) -> Int32 {
             switch c {
             case .gate(let r):
@@ -305,17 +327,21 @@ struct RemoteRunner {
 
         // MARK: Steps
 
-        /// Run a script; its `key=value` output. stderr goes to ours.
+        /// Run a script; its `key=value` output. stderr goes to the step log while preparing, then to ours.
         @discardableResult
         private func call(_ s: RemoteScript, until: Date, stoppable: Bool = true) throws -> [String: String] {
             RemoteOutput.parse(String(decoding: try callRaw(s, until: until, stoppable: stoppable), as: UTF8.self))
+        }
+
+        private func errorOutput(_ d: Data) {
+            if progress.preparing { log.add(d) } else { remote.rawStderr(d) }
         }
 
         private func callRaw(_ s: RemoteScript, until: Date, stoppable: Bool) throws -> Data {
             var out = Data()
             let r = Exec.run([remote.shell.ssh] + remote.shell.sshArguments(worker), stdin: s.stdin,
                              cancelled: { (stoppable && monitor.cause != nil) || monitor.impatient || Date() >= until },
-                             out: { out.append($0) }, err: remote.rawStderr)
+                             out: { out.append($0) }, err: errorOutput)
             switch r {
             case .exited(0): return out
             case .exited(255), .signalled, .notStarted: throw Failure.unavailable("not reachable over SSH")
@@ -326,6 +352,7 @@ struct RemoteRunner {
         }
 
         private func prepare(limit: Date) throws -> ContainerSpec {
+            log.begin("sync")
             let p = try call(RemoteScripts.probe(keep: project.workspace, meminfo: remote.meminfo), until: limit)
             if let why = Capacity.problem(p, worker.availability) { throw Failure.unavailable(why) }
             guard let uid = p["uid"], let gid = p["gid"], let home = p["home"], home.hasPrefix("/"),
@@ -342,33 +369,49 @@ struct RemoteRunner {
                 throw Failure.unavailable("the workspace is in use")
             }
             try sync(limit: limit)
+            ctx.stderr("cgate: " + log.line)
 
+            log.begin("image")
             let tag = dockerfile.map { "cgate:\(project.id)-\(OffloadNames.sha256(Data($0.utf8)).prefix(12))" } ?? config.image!
             let image = try call(RemoteScripts.image(tag: tag, dockerfile: dockerfile), until: limit)["image"] ?? ""
             guard !image.isEmpty else { throw Failure.failed("no image") }
+            ctx.stderr("cgate: " + log.line)
             let spec = ContainerSpec(project: project, config: config, worker: worker, job: id, cwd: ctx.cwd,
                                      command: runner.options.command, remoteHome: home, uid: uid, gid: gid,
                                      workerCPUs: cpus, image: image)
+            log.begin("services")
             try call(RemoteScripts.services(workspace: project.workspace, job: id, directories: spec.directories,
                                             spec.services), until: limit)
+            if !config.services.isEmpty { ctx.stderr("cgate: " + log.line) }
+            log.begin("setup")
+            var unchanged = 0
             for (i, s) in config.setup.enumerated() {
+                log.reset()
                 let stamp = ContainerSpec.stamp(image: image, step: s, env: config.env) {
                     FileManager.default.contents(atPath: project.worktree + "/" + $0)
                 }
-                try call(RemoteScripts.step(workspace: project.workspace, job: id, stampName: "setup-\(i)", stamp: stamp,
+                let r = try call(RemoteScripts.step(workspace: project.workspace, job: id, stampName: "setup-\(i)", stamp: stamp,
                                             what: "setup step \(i + 1)", directories: spec.directories,
                                             arguments: spec.stepArguments("setup-\(i)", s.run)), until: limit)
+                if r["skipped"] == "1" { unchanged += 1 }
             }
+            if !config.setup.isEmpty {
+                ctx.stderr("cgate: " + log.line + (unchanged > 0 ? " (\(unchanged) of \(config.setup.count) unchanged)" : ""))
+            }
+            log.begin("before")
             for (i, line) in config.before.enumerated() {
+                log.reset()
                 try call(RemoteScripts.step(workspace: project.workspace, job: id, stampName: nil, stamp: "",
                                             what: "before step \(i + 1)", directories: spec.directories,
                                             arguments: spec.stepArguments("before-\(i)", line)), until: limit)
             }
+            if !config.before.isEmpty { ctx.stderr("cgate: " + log.line) }
             return spec
         }
 
         private func sync(limit: Date) throws {
             for attempt in 0..<2 {
+                log.reset()
                 guard let list = FileList.build(worktree: project.worktree, envPatterns: envPatterns) else {
                     throw Failure.failed("can't list the files of \(project.worktree)")
                 }
@@ -400,7 +443,7 @@ struct RemoteRunner {
             var list = Data()
             for f in files { list.append(Data("./\(f)".utf8)); list.append(0) }
             switch Exec.run([remote.shell.rsync, "-e", remote.shell.rsyncTransport, "--timeout=60"] + args, stdin: list,
-                            cancelled: cancelled, err: remote.rawStderr) {
+                            cancelled: cancelled, err: errorOutput) {
             case .exited(let c): return c
             case .cancelled: throw Failure.stopped
             case .signalled, .notStarted: throw Failure.failed("rsync could not run")

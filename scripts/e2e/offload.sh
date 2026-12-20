@@ -82,6 +82,7 @@ check "ignored file stays here, env file is copied" bash -c "grep -qx .env '$T/1
 check "env file mode 600: $(grep ^600 "$T/1.out")" has "$T/1.out" '^600 [1-9]'
 check "plain env value unchanged" grep -qxF "it's \$HOME" "$T/1.out"
 check "not root, same path" bash -c "! grep -qx 0 '$T/1.out' && grep -qxF '$REPO' '$T/1.out'"
+check "only step lines before the job: $(grep -c "^cgate: " "$T/1.err")" test -z "$(grep -vE "^cgate: (sync|image|setup|start) [0-9.]+(s|m[0-9s]*)( \(.*\))?$|^cgate: (running on w|artifacts)|^err$|^worker w unavailable.*waiting" "$T/1.err")"
 check "stderr separate" bash -c "grep -qx err '$T/1.err' && ! grep -qx err '$T/1.out'"
 check "artifact fetched, worktree untouched" bash -c "[[ \$(cat '$T'/artifacts/*/out/f) == art && ! -e '$REPO/out' ]]"
 check "names starting with # and ; copied both ways" bash -c "grep -qx hash '$T/1.out' && grep -qx semi '$T/1.out' && ls '$T'/artifacts/*/'#art' >/dev/null"

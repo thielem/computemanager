@@ -527,6 +527,7 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | RAM limit | Covers the whole job: services get their declared `memory`, the rest goes to the job container |
 | CPU limit | Also covers the whole job, split the same way |
 | Niceness | Not applied on workers; the CPU limit does that job |
+| Output while preparing | One line per step with its duration: sync, image, services, setup, before, start. What a step prints is shown only if it fails: the last 40 lines, at most 8 KB. With `--wait`, not for every failed connection. The job's own output is never changed |
 | Out of memory | Reported as such, with the container's exit code (137) |
 | Command | One argument = shell line via bash if the image has it, else `sh`; several = argv. The image's entrypoint is not used. The Mac's environment is not passed on |
 | Services | Same limits and restrictions, but with the capabilities official images need to switch from root to their own user (CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID) |

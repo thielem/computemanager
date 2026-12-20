@@ -60,8 +60,10 @@ case "serve":
     }
     do { try server.start() } catch { die("gatehost: cannot serve \(socket): \(error)") }
     out("gatehost serving \(socket) pid \(getpid()) slots \(settings.slots) push \(push)")
-    signal(SIGTERM) { _ in exit(0) }
-    signal(SIGINT) { _ in exit(0) }
+    // Signals arrive on any thread; a closure in top-level code would be bound to the main actor.
+    let quit: @Sendable @convention(c) (Int32) -> Void = { _ in _exit(0) }
+    signal(SIGTERM, quit)
+    signal(SIGINT, quit)
     dispatchMain()
 
 case "ctl":

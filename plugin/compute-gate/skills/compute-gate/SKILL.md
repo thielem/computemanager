@@ -32,4 +32,18 @@ The user's machine has a limited number of slots for heavy runs. Respect it.
   (stop the background task), start no new ones, then continue without them or report.
 - **Killed** (exit 77 walltime / 78 user): don't rerun blindly; raise `--max` only if justified,
   otherwise report.
+- **Other machine (`--on <worker>`), experimental:** you are not asked automatically. Use it only if
+  the user wants it or the project is set up for it; `cgate offload status` shows the workers and
+  whether this project has a config. Without `--on` (or with `--local`) a command runs on this
+  machine, as always.
+  `cgate run --on ubuntu1 --wait --max 40m -- 'scripts/check.sh' > /tmp/x.log 2>&1`
+  - Runs in a Linux container on a copy of the worktree, including uncommitted files. Changes there
+    are **not** copied back, so don't offload formatters, code generation or lockfile updates.
+    No `.git`, no Docker, no macOS tools there.
+  - Put redirections outside the quotes, otherwise the file stays in the container.
+  - Not together with `--ticket`. `--wait` tries again while the worker is busy or unreachable.
+    Give `--max` generously: it counts from the start of the command, not the preparation.
+  - **Exit 80:** the command did not run; stderr says why. Don't switch to this machine silently:
+    use `--wait`, or decide for `--local` and say so.
+  - **Exit 81:** contact was lost and the result is unknown. It may have run; check before repeating.
 - `cgate status` shows slots, running jobs and the queue.
