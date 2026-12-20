@@ -388,8 +388,8 @@ Availability (per worker, all enabled rules must pass):
 
 | Rule | Default | On | Note |
 |---|---|---|---|
-| CPU below | 50 % | yes | |
-| Free RAM at least | 4 GB | yes | `MemAvailable`. Must also cover the job's RAM limit, even if the rule is off. ubuntu1 had 3.7 GiB when measured, so it would currently count as unavailable |
+| CPU below | 70 % | yes | From M2 (needs metrics) |
+| Free RAM at least | 1 GB | yes | `MemAvailable`; value for the M1 pilot. It may be below the job's 4 GB limit: if the worker runs short, the job (or something else there) can be killed for memory |
 | Free disk at least | 8 GB | yes | Filesystems of `~/offload` and the Docker root. 10 GB would probably fail after the first image is built |
 | Slots | 1 | always | |
 
@@ -410,7 +410,7 @@ Offer (all conditions of a rule must be true, any enabled rule is enough; the wo
 
 Users can switch, edit, add and delete rules, and combine conditions. A rule without conditions is invalid and never matches. Conditions about a worker are checked per worker.
 
-With the defaults, a worker above 50 % CPU is never offered, even if the Mac is busier: the availability rule excludes it first.
+With the defaults, a worker above 70 % CPU is never offered, even if the Mac is busier: the availability rule excludes it first.
 
 Several available workers → offer the one with the lowest CPU.
 
@@ -571,11 +571,11 @@ Offer a worker when any of these rules applies    [+] [-]
   [ ] No free slot on this Mac
 
 Workers                                           [+] [-]
-  ubuntu1      unavailable: 3.7 GB RAM free, needs 4 GB
+  ubuntu1      unavailable: 0.8 GB RAM free, needs 1 GB
     Enabled [x]   SSH host [ubuntu1]   [Test connection]
     Available only if all of these apply
-      [x] CPU below                                50 %
-      [x] Free RAM at least                        4 GB
+      [x] CPU below                                70 %
+      [x] Free RAM at least                        1 GB
       [x] Free disk at least                       8 GB
     Slots 1    CPU limit 6    RAM limit 4 GB
 
@@ -606,7 +606,7 @@ An unavailable worker shows the failing rule, as above. An available one shows i
 | Needs `.venv` with Python 3.13, plus Node 22 and pnpm 10 | Own Dockerfile; the existing images are separate and contain no test dependencies |
 | `check.sh` calls git only if `FINARA_DATABASE_URL` is unset | Works without `.git` |
 | No env file needed for these checks | `.keys.env` is ignored by git and matches the pattern, so it is copied where it exists |
-| ubuntu1 had 3.7 GiB RAM available, the job needs 4 GB | `--on` would exit 80. Free RAM on ubuntu1 before the pilot |
+| ubuntu1 had 3.7 to 5 GiB RAM available, the job may use 4 GB | Runs with the 1 GB rule; out of memory is possible when other jobs run there |
 | `--e2e` needs browsers, API and web server | Not in the pilot |
 | RAM use of `check.sh` is unknown | Measure first in M1; 4 GB including PostgreSQL is an assumption |
 
@@ -629,7 +629,7 @@ Success: the same commit gives the same result on both machines, and run times a
 | M2 | Metrics, availability and offer rules, hook offer, saved answers, skill text |
 | M3 | Settings tab, menu status |
 
-Before M1: at least 4 GB of available RAM on ubuntu1, and enough free disk (clearing the unused Docker build cache was approved; result not recorded yet).
+M1 stops for the user's review after the finara pilot. Disk on ubuntu1 was freed before M1 (22 GB free).
 
 ### 12.12 Decisions
 
@@ -639,5 +639,6 @@ None open. Resolved by the user:
 |---|---|---|
 | O8 | Does "No more" / Meeting also block workers? | Yes, for new jobs |
 | O9 | When to offer by default | One rule: Mac CPU above 50 % and worker CPU lower. Other rules available, off |
-| O10 | Limit per job on ubuntu1 | 6 CPUs and 4 GB RAM including services, one slot. The free-RAM rule follows at 4 GB |
+| O10 | Limit per job on ubuntu1 | 6 CPUs and 4 GB RAM including services, one slot |
+| O12 | Availability limits | Worker CPU below 70 %; at least 1 GB free RAM for the pilot |
 | O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 3 per worker |
