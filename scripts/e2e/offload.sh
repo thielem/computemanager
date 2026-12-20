@@ -34,8 +34,9 @@ git -C "$REPO" init -q
 printf 'FROM busybox:1.36\n' >"$REPO/Dockerfile.ci"
 cat >"$REPO/.cgate.json" <<'J'
 {"dockerfile":"Dockerfile.ci","env":{"GREETING":"it's $HOME"},"artifacts":["nope","out","#art","evil/hostname"],
- "setup":[{"run":"echo setup >> ran","inputs":["lock"]}],"caches":{"c":"/cache"}}
+ "setup":[{"run":"echo setup >> ran","inputs":["lock"]}],"caches":{"c":"/cache","l":"link/deep"}}
 J
+mkdir "$REPO/real"; echo k >"$REPO/real/keep"; ln -s real "$REPO/link"; ln -s nowhere "$REPO/dangling"
 echo 1 >"$REPO/lock"; echo data >"$REPO/sub dir/ü 'x'.txt"; printf '.env*\n*.key\n' >"$REPO/.gitignore"
 echo hash >"$REPO/#notes"; echo semi >"$REPO/;semi"
 echo "SECRET=s3cret" >"$REPO/.env"; echo no >"$REPO/a.key"
@@ -109,8 +110,8 @@ check "deleted file is gone there" bash -c "! grep -q 'sub dir' '$T/2.out'"
 check "setup ran once, cache kept" test "$(grep -cx setup "$T/2.out") $(grep -cx c "$T/2.out")" = "1 1"
 start=$(date +%s); run --max 2m -- true 2>"$T/2b.err"; echo "  (repeated run of 'true': $(( $(date +%s) - start ))s)"
 
-(cd empty/dir && run --max 2m -- 'touch x && stat -c %u . && pwd') >"$T/2c.out" 2>"$T/2c.err"; rc=$?
-check "empty working directory is there and writable (got $rc)" bash -c "[[ $rc -eq 0 ]] && grep -qxF '$REPO/empty/dir' '$T/2c.out'"
+(cd empty/dir && run --max 2m -- 'touch x && stat -c %u . && pwd && touch ../../link/deep/f') >"$T/2c.out" 2>"$T/2c.err"; rc=$?
+check "empty working directory and cache below a linked folder are there and writable (got $rc)" bash -c "[[ $rc -eq 0 ]] && grep -qxF '$REPO/empty/dir' '$T/2c.out'"
 check "nothing in the workspace belongs to root" test -z "$(remote "find offload/$WS -user 0")"
 
 echo "-- connection lost while preparing and while starting"
