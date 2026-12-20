@@ -41,7 +41,7 @@ struct FileList: Equatable {
                 if env { list.env.append(p) }
             case .linkToFile where env: list.linkedEnv.append(p)
             case .link, .linkToFile: list.files.append(p)
-            case .other: break  // deleted in the worktree, submodule, nested repository
+            case .other: break  // deleted in the worktree, dangling link, submodule, nested repository
             }
         }
         for p in normal { add(p, env: isEnv(p)) }
@@ -60,7 +60,10 @@ struct FileList: Equatable {
         guard lstat(path, &st) == 0 else { return .other }
         switch st.st_mode & S_IFMT {
         case S_IFREG: return .file
-        case S_IFLNK: return stat(path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG ? .linkToFile : .link
+        case S_IFLNK:
+            // A link to nothing is left out: macOS rsync follows it while sending and fails.
+            guard stat(path, &st) == 0 else { return .other }
+            return st.st_mode & S_IFMT == S_IFREG ? .linkToFile : .link
         default: return .other
         }
     }
