@@ -29,6 +29,26 @@ case "\$1 \$*" in "ps "*" label=cgate=1 "*) exit 0;; esac
 exec $real "\$@"
 J')
 [[ "$R" =~ ^\.cme2e-[A-Za-z0-9]{8}$ ]] || { echo "can't create a directory on $W"; exit 1; }
+hash8() { printf %s "$1" | shasum -a 256 | cut -c1-8; }
+REPO2="$(dirname "$REPO")/second/cme2e"
+WS="cme2e-$(hash8 "$REPO")" WS2="cme2e-$(hash8 "$REPO2")" CACHE="cme2e-$(hash8 "$REPO/.git")"
+# Everything this run made on the worker, also after an abort: first our processes here, then
+# containers and networks of our two workspaces, the directory, and the image of our repository.
+clean_worker() {
+  local p ws there=""
+  [[ "$R $WS $WS2 $CACHE" =~ ^\.cme2e-[A-Za-z0-9]{8}(\ cme2e-[0-9a-f]{8}){3}$ ]] || return 0
+  for p in $(jobs -p); do pkill -KILL -P "$p"; kill -KILL "$p"; done 2>/dev/null
+  stop_host
+  for ws in "$WS" "$WS2"; do
+    there+="docker ps -aq --filter label=cgate.workspace=$ws | xargs -r docker rm -f -v >/dev/null; "
+    there+="docker network ls -q --filter label=cgate.workspace=$ws | xargs -r docker network rm >/dev/null; "
+  done
+  # Twice: a script that was still going on can't create anything once the directory is gone.
+  if remote "$there rm -rf -- \"\${HOME:?}/$R\"; $there docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=cgate:$CACHE-*' | xargs -r docker rmi >/dev/null; [ ! -e \"\$HOME/$R\" ]"; then R=""
+  else echo "could not clean up on $W: ~/$R, workspaces $WS $WS2"; R=""; fi
+}
+trap clean_worker EXIT
+trap 'exit 130' INT TERM
 echo "directory on $W: ~/$R"
 # Breaks one connection when $T/drop holds a text that is in the script being sent:
 # `lost <text>` = the script runs, its answer is lost; `kill <text>` = ssh is killed after 3 s.
@@ -94,7 +114,6 @@ note_volumes() {
 PG='"image":"postgres:16","env":{"PGHOST":"db","PGUSER":"postgres","PGPASSWORD":"x"},
  "services":{"db":{"image":"postgres:16","cpus":0.5,"memory":"256m","env":{"POSTGRES_PASSWORD":"x"},"readyCommand":"pg_isready -h localhost"}}'
 wait_running() { for _ in $(seq 900); do has "$1" 'cgate: running on [wp] ' && return 0; sleep 0.2; done; return 1; }
-WS="cme2e-$(printf %s "$REPO" | shasum -a 256 | cut -c1-8)"
 before=$(jobs_there)
 start_host --slots 1 --grace 10
 iso cgate offload status
@@ -119,9 +138,8 @@ check "modes of root and workspace" test "$(remote "stat -c %a $R/offload $R/off
 check "no secret in output or host log" bash -c "! grep -rq s3cret '$T/1.out' '$T/1.err' '$HOSTLOG'"
 
 echo "-- in the background, own app and worktree: cgate and app die, nobody comes back (checked at the end)"
-REPO2="$(dirname "$REPO")/second/cme2e"; mkdir -p "$(dirname "$REPO2")"; cp -R "$REPO" "$REPO2"
+mkdir -p "$(dirname "$REPO2")"; cp -R "$REPO" "$REPO2"
 echo "{$PG}" >"$REPO2/.cgate.json"
-WS2="cme2e-$(printf %s "$REPO2" | shasum -a 256 | cut -c1-8)"
 SOCK1=$SOCK HOST1=$HOST_PID SOCK="/tmp/cm-e2e-$$-2.sock"
 start_host --slots 1 --grace 10
 (cd "$REPO2" && ON=p run --max 5s -- 'sleep 300') >"$T/ws2.out" 2>"$T/ws2.err" & P=$!
@@ -311,11 +329,11 @@ remote "cd $R/offload && for i in 1 2 3 4 5 6; do mkdir -p $F\$i/src && printf '
 check "eight there" test "$(there)" = "$(sorted "$WS" "$WS2" ${F}1 ${F}2 ${F}3 ${F}4 ${F}5 ${F}6)"
 run --max 1m -- true 2>"$T/13.err"; rc=$?
 check "five left, the oldest is in use and stays (got $rc): $(there)" test "$rc $(there)" = "0 $(sorted "$WS" "$WS2" ${F}1 ${F}2 ${F}6)"
+sed -i '' 's/"value":8}/"value":99999}/' "$COMPUTEMANAGER_SUPPORT_DIR/offload.json"
+check "disk rule is set to 99999 GB" test "$(grep -c '"value":99999}' "$COMPUTEMANAGER_SUPPORT_DIR/offload.json")" = 2
 run_once --max 1m -- true 2>"$T/14.err"; rc=$?
 check "low disk: 80 (got $rc): $(cut -c1-90 "$T/14.err" | tail -1)" bash -c "[[ $rc -eq 80 ]] && grep -q 'disk free, needs 99999 GB' '$T/14.err'"
 check "idle ones removed, its own and the one in use stay: $(there)" test "$(there)" = "$(sorted "$WS" ${F}6)"
 
-stop_host
-CACHE="cme2e-$(printf %s "$REPO/.git" | shasum -a 256 | cut -c1-8)"
-[[ "$R $CACHE" =~ ^\.cme2e-[A-Za-z0-9]{8}\ cme2e-[0-9a-f]{8}$ ]] && remote "rm -rf -- \"\${HOME:?}/$R\"; docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=cgate:$CACHE-*' | xargs -r docker rmi >/dev/null"
+clean_worker
 finish
