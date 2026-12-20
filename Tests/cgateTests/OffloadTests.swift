@@ -637,6 +637,73 @@ private func workspaces(_ f: FakeWorker) throws -> Set<String> {
         #expect(FileManager.default.fileExists(atPath: f.home + "/offload/p-00000006/src"))
     }
 
+    /// Cleanup and claim take turns; whoever doesn't get the lock in time touches nothing.
+    @Test func cleanupAndClaimExcludeEachOther() async throws {
+        let f = try filled(6)
+        f.touch("hold-ps")
+        async let cleaned = offPool { f.sh(RemoteScripts.cleanup(all: false)).out }
+        #expect(await eventually(20) { f.exists("holding") })
+        let claim = RemoteScripts.claim(workspace: "p-00000006", job: UUID(), worktree: "/a", prepareLimit: 600)
+        async let claimed = offPool { f.sh(claim).out }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        f.remove("hold-ps")
+        #expect(await cleaned == "removed=p-00000006\n")
+        #expect(await claimed == "claimed=1\n")
+        #expect(FileManager.default.fileExists(atPath: f.home + "/offload/p-00000006/active"))
+
+        let g = try filled(7)
+        g.touch("locked")
+        #expect(g.sh(RemoteScripts.cleanup(all: false)).code == 0)
+        #expect(g.sh(claim).out == "busy=1\n")
+        #expect(try workspaces(g) == names([1, 2, 3, 4, 5, 6, 7]))
+    }
+
+    /// Between renaming and giving back (a cleanup next to 0.2.0) another cleanup must not delete it.
+    @Test func trashThatIsInUseGoesBack() throws {
+        let f = try filled(2)
+        let (fm, root) = (FileManager.default, f.home + "/offload")
+        for (i, active) in [(1, true), (2, false)] {
+            let t = "\(root)/.trash.p-0000000\(i).77"
+            try fm.moveItem(atPath: "\(root)/p-0000000\(i)", toPath: t)
+            if active { try claimed(t) }
+        }
+        #expect(f.sh(RemoteScripts.cleanup(all: false)).code == 0)
+        #expect(try workspaces(f) == names([1]) && fm.fileExists(atPath: root + "/p-00000001/src"))
+    }
+
+    /// What can't be deleted at once is no workspace any more: it must not cost another one.
+    @Test func failedDeletionCountsOnce() throws {
+        let f = try filled(7)
+        let file = f.home + "/offload/p-00000007/src/x"
+        FileManager.default.createFile(atPath: file, contents: nil)
+        #expect(chflags(file, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = Exec.capture(["/usr/bin/chflags", "-R", "nouchg", f.home]) }
+        #expect(f.sh(RemoteScripts.cleanup(all: false)).out == "removed=p-00000006\n")
+        #expect(try workspaces(f).filter { !$0.hasPrefix(".trash") } == names([1, 2, 3, 4, 5]))
+    }
+
+    /// A job may close a folder; the file in it is still there.
+    @Test(arguments: [0o000, 0o600]) func closedFoldersAreOpenedForDeletion(_ mode: Int) throws {
+        let f = try FakeWorker()
+        let fm = FileManager.default
+        let ws = try workspace(f, "p-00000001"), outside = f.dir + "/outside"
+        for d in [ws + "/src/conf", ws + "/src/a/b", ws + "/src/kept", outside] {
+            try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+            fm.createFile(atPath: d + "/.env", contents: nil)
+        }
+        try fm.createSymbolicLink(atPath: ws + "/src/link", withDestinationPath: outside)
+        let closed = [ws + "/src/conf", ws + "/src/a/b", ws + "/src/a", outside]
+        for d in closed { try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: d) }
+        defer { for d in closed.reversed() { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: d) } }
+        let r = f.sh(RemoteScripts.applyManifest(workspace: "p-00000001", removed: ["conf/.env", "a/b/.env", "gone/.env"], files: ["kept/.env"]))
+        #expect(r.code == 0, "\(r.out)")
+        #expect(try Set(fm.contentsOfDirectory(atPath: ws + "/src")) == ["kept", "link"])
+        // Behind a link nothing is opened, and it can't be told whether the file is gone.
+        #expect(f.sh(RemoteScripts.applyManifest(workspace: "p-00000001", removed: ["link/.env"], files: [])).code == 3)
+        #expect(try fm.attributesOfItem(atPath: outside)[.posixPermissions] as? Int == mode)
+        #expect(f.sh(RemoteScripts.manifest(workspace: "p-00000001")).out == "kept/.env\0")
+    }
+
     /// Forgetting it would leave it there for good.
     @Test func fileThatCannotBeDeletedIsNotForgotten() throws {
         let f = try FakeWorker()

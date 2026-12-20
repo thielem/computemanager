@@ -8,6 +8,7 @@ import Shared
 /// `dir/hold-rm`, `dir/hold-create`, `dir/hold-ps`: that docker command waits until the file is gone.
 /// `cutBefore` / `cutAfter`: the connection breaks before / after the worker ran a script.
 /// `dir/disk`: free GB without any workspace; each takes 1 GB. `dir/docker-disk`: same for Docker's disk.
+/// `dir/locked`: the lock can't be taken.
 /// `dir/service-argv`: what services got after the image, NUL-separated.
 /// `dir/rsync-drop`: the next rsync fails. `dir/rsync-hold`: pulls wait until it is gone.
 final class FakeWorker: Sendable {
@@ -76,6 +77,13 @@ final class FakeWorker: Sendable {
             echo "/dev/x 1 1 $((($(cat '\(base)/'$f) - n) * 1048576)) 1% /"
             """)
         try tool("date", #"case "$1" in -d) echo "$2" | grep -q '^2020-01-01 00:00:00 +0100$' && echo 1577833200;; *) exec /bin/date "$@";; esac"#)
+        // macOS has no flock(1). The lock belongs to the open file, so it outlives this process.
+        try tool("flock", """
+            [ "$1" = -u ] || [ ! -e '\(base)/locked' ] || exit 1
+            exec /usr/bin/perl -e 'use Fcntl ":flock"; my ($o, $n, $fd) = @ARGV; $fd = $n if $o eq "-u";
+              open(my $f, ">&=", $fd) or exit 1; exit !flock($f, LOCK_UN) if $o eq "-u";
+              for (0 .. $n * 50) { exit 0 if flock($f, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.02) } exit 1' -- "$@"
+            """)
         try tool("setsid", #"exec "$@""#)
         try tool("docker", "T='\(base)'\n" + Self.docker)
         git("init", "-q")
@@ -158,6 +166,7 @@ final class FakeWorker: Sendable {
             case "$*" in
             *'"cgate.job"'*) sed -n 's/^cgate\.job=//p' "$d/labels";;
             *'"cgate.workspace"'*) sed -n 's/^cgate\.workspace=//p' "$d/labels";;
+            *'"cgate.role"'*) echo "$(sed -n 's/^cgate\.role=//p' "$d/labels")/";;
             *) basename "$d";; esac
           }
           for d in "$S"/*; do

@@ -7,6 +7,7 @@ import Foundation
 /// contains `stop` after `cgate offload stop`),
 /// `~/offload/<workspace>/{.cgate-workspace,active,manifest,src,home,stamps}`,
 /// `~/offload/.cache/<project>/<name>`.
+/// `~/offload/.lock`: see `lock`.
 ///   .cgate-workspace   line 1 `cgate-workspace`, line 2 SHA-256 of the worktree path, line 3 the path;
 ///                      its mtime = last use
 ///   active             `<job id> <deadline, epoch seconds>` while a run prepares or runs
@@ -51,14 +52,48 @@ public enum RemoteScripts {
           find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null
           rm -rf -- "${1:?}"
         }
-        # Rename first: a deletion that is interrupted is finished by the next cleanup.
+        # Cleanup and claim exclude each other, so a workspace can't be claimed and removed at the same
+        # time. 0.2.0 doesn't take the lock, and it may be missing (no flock). Never waits longer
+        # than <seconds>; after one failure it isn't tried again.
+        lock() {
+          command -v flock >/dev/null || return 0
+          [ -z "${no_lock:-}" ] && [ ! -L "$root/.lock" ] && { exec 9>"$root/.lock"; } 2>/dev/null || return 1
+          flock -w "$1" 9 || { exec 9>&-; no_lock=1; return 1; }
+        }
+        unlock() { ! command -v flock >/dev/null || { flock -u 9; exec 9>&-; }; }
+        # For cleanup only, a claim may take over such a workspace: the container of an ended job is
+        # there, so its cgate may still be fetching artifacts. If Docker can't be asked: assume yes.
+        has_result() {
+          local roles
+          roles=$(docker ps -a --filter "label=cgate.workspace=$1" --format '{{.Label "cgate.role"}}/' 2>/dev/null) || return 0
+          case $'\n'"$roles"$'\n' in *$'\n/\n'*) return 0;; esac
+          return 1
+        }
+        # Rename first: a deletion that is interrupted is finished by the next cleanup. True = it is
+        # no longer a workspace, even if not everything could be deleted yet.
         remove_ws() {
-          usable "$1" || return 1
-          local t="$root/.trash.${1##*/}.$$"
-          mv -- "$1" "$t" || return 1
-          # Claimed between the check and the renaming: give it back.
-          if is_active "$t" && [ ! -e "$1" ] && mv -- "$t" "$1"; then return 1; fi
-          purge "$t" && printf 'removed=%s\n' "${1##*/}"
+          local name=${1##*/} t
+          t="$root/.trash.$name.$$"
+          lock 10 || return 1
+          if ! usable "$1" || in_use "$name" || has_result "$name" || ! mv -- "$1" "$t"; then unlock; return 1; fi
+          # Claimed by 0.2.0 between the check and the renaming: give it back.
+          if is_active "$t" && [ ! -e "$1" ] && mv -- "$t" "$1"; then unlock; return 1; fi
+          unlock
+          purge "$t" && printf 'removed=%s\n' "$name"
+          return 0
+        }
+        # What interrupted cleanups and claims left. One that a run has claimed goes back.
+        purge_trash() {
+          local d name old=()
+          lock 10 || return 0
+          for d in "$root"/.trash.*; do
+            [ -d "$d" ] && [ ! -L "$d" ] || continue
+            name=${d##*/.trash.}; name=${name%.*}
+            if is_active "$d" && [ ! -e "$root/$name" ] && mv -- "$d" "$root/$name"; then continue; fi
+            old+=("$d")
+          done
+          unlock
+          for d in ${old[@]+"${old[@]}"}; do purge "$d"; done
         }
         # low_disk <KB>: less is free where the workspaces are. 0 = never; also if unknown.
         low_disk() {
@@ -71,11 +106,11 @@ public enum RemoteScripts {
         # The count includes the one about to be used, even if it doesn't exist yet.
         cleanup_ws() {
           local keep=$1 max=$2 age=$3 min=$4 d name n=0 m
-          for d in "$root"/.trash.*; do purge "$d"; done
+          purge_trash
           find "$root" -maxdepth 1 -type f -name '.gone-*' -mmin +60 -exec rm -f -- {} +
           for d in "$root"/*; do
             name=${d##*/}
-            usable "$d" && [ "$name" != "$keep" ] && ! in_use "$name" || continue
+            usable "$d" && [ "$name" != "$keep" ] || continue
             [ "$age" -eq 0 ] || [ -n "$(find "$d/.cgate-workspace" -prune -mmin "+$age" 2>/dev/null)" ] || continue
             remove_ws "$d"
           done
@@ -84,7 +119,7 @@ public enum RemoteScripts {
           while IFS= read -r m; do  # least recently used first
             [ "$n" -gt "$max" ] || low_disk "$min" || break
             d=${m%/.cgate-workspace}; name=${d##*/}
-            usable "$d" && [ "$name" != "$keep" ] && ! in_use "$name" && remove_ws "$d" && n=$((n - 1))
+            usable "$d" && [ "$name" != "$keep" ] && remove_ws "$d" && n=$((n - 1))
           done < <(ls -tr "$root"/*/.cgate-workspace 2>/dev/null)
           return 0
         }
@@ -242,26 +277,31 @@ public enum RemoteScripts {
             root_ok || die "~/offload exists but was not created by cgate"
             local d="$root/$ws" t="$root/.trash.new.$job" line ids nets
             still_wanted
+            # A cleanup by 0.2.0 may take it away at any point: try again then.
+            vanished() { [ ! -e "$d" ] && echo busy=1; }
+            lock 30 || { echo busy=1; return 0; }
             [ ! -L "$d" ] || die "the workspace is a symlink"
             if [ ! -e "$d" ]; then
               mkdir "$t" "$t/src" "$t/home" "$t/stamps" &&
                 printf 'cgate-workspace\n%s\n%s\n' "$hash" "$shown" > "$t/.cgate-workspace" &&
                 mv -- "$t" "$d" || die "can't create the workspace"
             fi
-            usable "$d" || die "~/offload/$ws was not created by cgate"
-            { IFS= read -r line; IFS= read -r line; } < "$d/.cgate-workspace"
-            [ "$line" = "$hash" ] || die "~/offload/$ws belongs to another worktree"
+            usable "$d" || { vanished && return 0; die "~/offload/$ws was not created by cgate"; }
+            { IFS= read -r line; IFS= read -r line; } 2>/dev/null < "$d/.cgate-workspace"
+            [ "$line" = "$hash" ] || { vanished && return 0; } || die "~/offload/$ws belongs to another worktree"
             for line in src home stamps; do
-              [ -d "$d/$line" ] && [ ! -L "$d/$line" ] || die "~/offload/$ws is damaged; run cgate offload cleanup --all"
+              [ -d "$d/$line" ] && [ ! -L "$d/$line" ] || { vanished && return 0; } || die "~/offload/$ws is damaged; run cgate offload cleanup --all"
             done
             if in_use "$ws"; then echo busy=1; print_holder; return 0; fi
-            set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
+            set_active "$job" "$(($(date +%s) + limit))" || { vanished && return 0; die "can't write to the workspace"; }
+            unlock
             rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-*
             ids=$(docker ps -aq --filter "label=cgate.workspace=$ws") || { remove_job; die "Docker is not usable"; }
             nets=$(docker network ls -q --filter "label=cgate.workspace=$ws")
             still_wanted  # after listing: what a later run creates is not in the lists
             [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
             [ -z "$nets" ] || docker network rm $nets >/dev/null 2>&1
+            vanished && return 0
             touch "$d/.cgate-workspace"
             echo claimed=1
 
@@ -288,7 +328,7 @@ public enum RemoteScripts {
         let (gone, kept) = (nulList(removed), nulList(files))
         return RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
-            local src f p in="$root/$ws/incoming"
+            local src f p rest part in="$root/$ws/incoming"
             cat > "$in" && [ "$(($(wc -c < "$in")))" -eq "$total" ] || { rm -f -- "${in:?}"; die "the file list did not arrive completely"; }
             still_ours
             src=$(cd -P -- "$root/$ws/src" && pwd -P) && [ -n "$src" ] || die "workspace missing"
@@ -296,8 +336,17 @@ public enum RemoteScripts {
               case "/$f/" in //*|*/../*) continue;; esac
               p=${f%/*}; [ "$p" != "$f" ] || p=.
               (
-                cd -P -- "$src/$p" 2>/dev/null || exit 0
-                case "$(pwd -P)/" in "$src"/*) ;; *) exit 0;; esac
+                # Down to the folder. A job may have closed one (mode 000): that is not "gone".
+                cd -P -- "$src" || exit 1
+                rest="$p/"
+                while [ -n "$rest" ]; do
+                  part=${rest%%/*}; rest=${rest#*/}
+                  [ -d "./$part" ] || exit 0
+                  if ! cd -P -- "./$part" 2>/dev/null; then
+                    [ ! -L "./$part" ] && chmod u+rwx "./$part" && cd -P -- "./$part" || exit 1
+                  fi
+                  case "$(pwd -P)/" in "$src"/*) ;; *) exit 0;; esac
+                done
                 f="./${f##*/}"
                 if [ -L "$f" ] || [ ! -d "$f" ]; then
                   rm -f -- "${f:?}" 2>/dev/null || { chmod u+rwx . && rm -f -- "${f:?}"; } || exit 1

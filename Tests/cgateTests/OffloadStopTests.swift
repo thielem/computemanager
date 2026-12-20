@@ -36,7 +36,7 @@ import Shared
     private func container(_ f: FakeWorker, _ name: String, _ job: UUID, _ ws: String, _ status: String) throws {
         let d = "\(f.dir)/docker/\(name)"
         try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
-        try "cgate=1\ncgate.job=\(RemoteScripts.id(job))\ncgate.workspace=\(ws)\n".write(toFile: d + "/labels", atomically: true, encoding: .utf8)
+        try "cgate=1\ncgate.job=\(RemoteScripts.id(job))\ncgate.workspace=\(ws)\n\(name.contains("-svc-") ? "cgate.role=aux\n" : "")".write(toFile: d + "/labels", atomically: true, encoding: .utf8)
         try (status + "\n").write(toFile: d + "/status", atomically: true, encoding: .utf8)
     }
 
@@ -196,6 +196,39 @@ import Shared
         let r = await stop(f, h.link)
         #expect(r.code == 0 && r.out.contains(RemoteScripts.id(id)), "\(r.out)")
         #expect(await h.status().leases.isEmpty)
+    }
+
+    /// The job has ended, cgate is fetching: a stop ends that too, and the result still counts.
+    @Test func stopDuringTheArtifactFetch() async throws {
+        let (f, h) = (try FakeWorker(), try harness())
+        try f.config(#"{"image":"img","artifacts":["x"]}"#); try f.put("a", "a"); f.touch("rsync-hold")
+        let go = run(h, f, "echo art > x; exit 4")
+        async let code = offPool(go)
+        #expect(await eventually(20) { f.exists("pulling") })
+        let r = await stop(f, h.link)
+        #expect(r.code == 0 && f.exists("rsync-hold"), "\(r.out)")
+        #expect(await code == 4)
+        #expect(await h.status().leases.isEmpty && f.containers.isEmpty && active(f) == nil)
+    }
+
+    /// The container of an ended job keeps its workspace from being cleaned up until it is
+    /// stopped or pruned: its cgate may still be fetching artifacts. Services don't count.
+    @Test func cleanupLeavesUnfetchedResults() throws {
+        let f = try FakeWorker()
+        let (job, ws) = (try leftovers(f), f.project.workspace)
+        let root = "\(f.home)/offload"
+        try FileManager.default.removeItem(atPath: "\(f.dir)/docker/cgate-\(RemoteScripts.id(job))-svc-db")
+        try FileManager.default.removeItem(atPath: "\(root)/\(ws)/active")  // by the watchdog
+        let other = "other-00000002", svc = UUID()
+        try FileManager.default.copyItem(atPath: "\(root)/\(ws)", toPath: "\(root)/\(other)")
+        try container(f, "cgate-\(RemoteScripts.id(svc))-svc-db", svc, other, "exited")
+        try "0".write(toFile: f.dir + "/disk", atomically: true, encoding: .utf8)
+        let clean = RemoteScripts.cleanup(all: false, minDisk: OffloadLimit(value: 8))
+        #expect(f.sh(clean).out == "removed=\(other)\n")
+        #expect(f.sh(RemoteScripts.cleanup(all: true, minDisk: OffloadLimit(value: 8))).out.isEmpty)
+        // It doesn't block the next run of its worktree, and after a stop it is free at once.
+        #expect(f.sh(RemoteScripts.free(job: job)).out == "was=ended\nfree=1\n")
+        #expect(f.sh(clean).out == "removed=\(ws)\n")
     }
 
     /// 0.2.0 writes the same `active` and labels. What isn't known is left out.

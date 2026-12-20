@@ -612,7 +612,13 @@ struct RemoteRunner {
             guard !config.artifacts.isEmpty else { return }
             Self.pruneArtifacts(remote.artifactsDir)
             let limit = Date().addingTimeInterval(600)
-            func interrupted() -> Bool { if case .signal? = monitor.cause { true } else { Date() >= limit } }
+            // Not by a gate level: the job is done. `cgate offload stop` frees the workspace, though.
+            func interrupted() -> Bool {
+                switch monitor.cause {
+                case .signal?, .gate(.userKill)?: true
+                default: Date() >= limit
+                }
+            }
             guard let found = try? callRaw(RemoteScripts.artifacts(workspace: project.workspace, paths: config.artifacts),
                                            until: Date().addingTimeInterval(60), stoppable: false) else {
                 return ctx.stderr("cgate: artifacts could not be fetched")
