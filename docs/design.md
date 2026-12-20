@@ -6,7 +6,7 @@
 |---|---|
 | Product | macOS menu bar app: fan modes + compute gate for AI agents |
 | Hardware | Apple Silicon; tested on an M2 Pro MacBook Pro |
-| Users | Single user, local only |
+| Users | Single user, local only. Draft: the same user's own workers on the LAN, reached over SSH (§12) |
 | Agents in scope | Claude Code only (for now) |
 | Core use case | User needs the machine (e.g. video call) → flip gate off, fans to Auto |
 | Distribution | Local build, ad-hoc signed (`codesign -s -`), no notarization |
@@ -26,6 +26,8 @@
 | fand | Root LaunchDaemon that talks to the SMC |
 | cgate | CLI used by hooks and agents to talk to the gate |
 | SMC | System Management Controller (fan/temperature keys) |
+| Main machine / worker | Draft (§12): the Mac that runs the app / another machine that only executes jobs sent to it |
+| Offer | Draft (§12): one-time hook deny asking the agent whether a heavy run should go to a worker |
 
 ## 2. Requirements
 
@@ -72,7 +74,7 @@ Priority: M = must, S = should, C = could.
 | AGENT-1a | `cgate wait --ticket <id>`: blocks until slot reserved for ticket (exit 0, "slot ready, held until HH:MM — claim with `cgate run --ticket <id>`") or ticket expires (exit 79) | M |
 | AGENT-1b | Busy message tells agent to run `cgate wait --ticket <id>` in background; Claude Code's background-task completion re-invokes the agent | M |
 | AGENT-2 | PreToolUse Bash hook never rewrites and never answers allow: a heavy unwrapped command is denied with a copyable `cgate run --max <est> -- '<cmd>'` suggestion; app unreachable → hook silent; busy/off are reported by `cgate run` itself | M |
-| AGENT-3 | Already-wrapped commands pass through unchanged | M |
+| AGENT-3 | Already-wrapped commands pass through unchanged. Draft exception: a `cgate run` without `--on`, `--local` or `--ticket` can be denied once with an offer (OFF-20) | M |
 | AGENT-4 | Auto pattern list (editable): pytest, xcodebuild, swift build/test, check.sh, pnpm/npm build/test, vitest, playwright, cargo build/test, docker build, make | M |
 | AGENT-5 | PreToolUse `"*"` hook: pending notice for session (stop, walltime, "slot ready (ticket X, held until HH:MM)") → deny once with notice text | M |
 | AGENT-5a | Skill tells agents to run heavy work in background (`run_in_background: true` + `cgate run ...`) so they keep making tool calls and see notices | M |
@@ -177,6 +179,8 @@ Auth: `getpeereid` / `LOCAL_PEERCRED` UID == console user UID (`SCDynamicStoreCo
 | 77 | Walltime kill | `killed: exceeded declared max runtime (<max>)` |
 | 78 | Killed by user (hard stop / UI kill) | `killed by user: hard stop` |
 | 79 | Ticket expired (`wait`/`run --ticket`) | `ticket <id> expired; retry cgate run` |
+| 80 | Draft (§12): worker unavailable, command not started | `worker <name> unavailable: <reason>; nothing ran. Use --local or retry` |
+| 81 | Draft (§12): contact lost, result unknown | `worker <name> lost: result unknown; the job is stopped there by <HH:MM> at the latest` |
 | 0 (`wait`) | Slot ready | `slot ready (ticket <id>, held until HH:MM): cgate run --ticket <id> --max ... -- <cmd>` |
 | 64 | Usage error | usage |
 
@@ -212,7 +216,7 @@ Hook mode: heavy unwrapped Bash → `permissionDecision: deny` with the `cgate r
 | pending_notices | [session_id: text] |
 | settings | patterns[], default_max (15 m), hard_cap (60 m) |
 
-Persisted: settings + level/slots in `gate.json` (GateStore). Leases in memory; cgate re-registers on app restart via heartbeat failure → `acquire` retry (no kill).
+Persisted: settings + level/slots in `gate.json` (GateStore). Draft: offload settings separately in `offload.json` (§12.7). Leases in memory; cgate re-registers on app restart via heartbeat failure → `acquire` retry (no kill).
 
 ### Fan state (fand)
 
@@ -299,7 +303,8 @@ docs/                design.md, CONTRIBUTING.md, RELEASING.md, claude-md-snippet
 | Target clamp | `F{n}Tg` clamped to `[F{n}Mn, F{n}Mx]` |
 | Input validation | Max line length, schema-checked JSON, version field |
 | Fail-open gate | Gate never blocks the user's own work when app is down |
-| Process kills | Only pgids of cgate-spawned children, only on hard stop / walltime+60 s / UI kill |
+| Process kills | Only pgids of cgate-spawned children, only on hard stop / walltime+60 s / UI kill. Draft: on workers only containers labelled with a cgate job id |
+| Workers (draft) | See §12.9 |
 | Install | Root files owned root:wheel, 0755/0644; uninstall removes all |
 
 ## 10. Hardware findings (M2 Pro MacBook Pro, macOS 27)
@@ -316,7 +321,7 @@ docs/                design.md, CONTRIBUTING.md, RELEASING.md, claude-md-snippet
 
 ## 11. Open decisions
 
-None open.
+Offload (§12, draft): see §12.12. Otherwise none open.
 
 ### Resolved
 
@@ -324,3 +329,290 @@ None open.
 |---|---|---|
 | O6 | Fan writes don't work on macOS 27 | Fan control is a must; if writes fail on macOS 27 we dig deeper. No read-only fallback |
 | O7 | Plugin name | `compute-gate` |
+
+## 12. Offload to workers (draft, not implemented)
+
+Heavy runs can go to another machine when the Mac is busy. The gate notices, the agent decides, `cgate` does the transport.
+
+### 12.1 Scope
+
+| Item | Value |
+|---|---|
+| Topology | One main machine (the Mac running the app) + a list of workers. First worker: `ubuntu1` |
+| Worker role | Executes jobs only. Never offloads, never initiates, knows nothing about the gate |
+| On the worker | SSH, rsync, Docker, standard Linux tools. Nothing gets installed |
+| Not in v1 | Equal machine groups, worker → Mac, jobs that need a Docker daemon (`docker build`, compose, testcontainers), git metadata or submodules on the worker, copying source changes back |
+
+Measured on 2026-12-20:
+
+| | Mac mini | ubuntu1 |
+|---|---|---|
+| CPU | 10 cores, arm64 | 8 cores, x86_64 |
+| RAM | — | 7.6 GiB, 3.7 GiB available |
+| Disk | — | 12.4 GiB free (87 % used) |
+| Docker | colima, 6 CPUs | 29.8, cgroup v2 |
+
+### 12.2 Requirements
+
+| ID | Requirement | Pri |
+|---|---|---|
+| OFF-1 | Configurable list of workers: name, SSH host, on/off, slots, limits, availability rules | M |
+| OFF-2 | Offload can be switched off as a whole; then behaviour is exactly as without §12 | M |
+| OFF-3 | Worker leases never use local slots and don't count in local ticket ETAs | M |
+| OFF-10 | Availability rules per worker, each editable and switchable; ALL enabled ones must pass (§12.3) | M |
+| OFF-11 | Worker slots always apply. Unreachable worker or stale metrics = unavailable | M |
+| OFF-12 | Offer rules, each editable and switchable; ANY enabled one is enough (§12.3) | M |
+| OFF-13 | CPU = measured utilisation averaged over 30 s, not load average | M |
+| OFF-14 | The hook reads cached values only; it never opens an SSH connection | M |
+| OFF-20 | Offer via hook deny; the agent answers with `--on <worker>` or `--local` (§12.4) | M |
+| OFF-21 | Never offer for the never-offload patterns or for local-only projects | M |
+| OFF-22 | Never fall back to the Mac silently: worker unavailable → exit 80, the agent decides | M |
+| OFF-30 | One-way sync into a cgate-owned directory per worktree, including ignored env files (§12.5) | M |
+| OFF-31 | One run at a time per worktree and worker | M |
+| OFF-32 | Clean up old workspaces, only ones cgate created | M |
+| OFF-40 | Docker only, with CPU, RAM and process limits; no Docker socket in the container (§12.6) | M |
+| OFF-41 | Output streams live; `cgate run` returns the container's exit code | M |
+| OFF-42 | A run survives an SSH drop | M |
+| OFF-43 | Soft stop, hard stop, per-job kill and walltime work as for local jobs; the worker enforces the time limit itself if the Mac disappears | M |
+| OFF-50 | Per-project config: image, setup, caches, services, artifacts (§12.5) | M |
+| OFF-51 | Saved per-project answer "not worthwhile" | M |
+| OFF-52 | Artifacts are fetched only if configured, and never overwrite the worktree | S |
+| OFF-60 | All rules and workers editable in Settings (§12.8) | M |
+| OFF-61 | Menu: worker name on the job row, worker status | S |
+
+### 12.3 Rules and metrics
+
+Availability (per worker, all enabled rules must pass):
+
+| Rule | Default | On | Note |
+|---|---|---|---|
+| CPU below | 50 % | yes | |
+| Free RAM at least | 3 GB | yes | `MemAvailable`. Must also cover the job's RAM limit, even if the rule is off |
+| Free disk at least | 8 GB | yes | Filesystems of `~/offload` and the Docker root. 10 GB would probably fail after the first image is built |
+| Slots | 1 | always | |
+
+Offer (any enabled rule is enough; the worker must also be available):
+
+| Rule | Default | On | Note |
+|---|---|---|---|
+| Mac CPU above | 70 % | yes | |
+| No free local slot | — | yes | Gate on, all slots leased or held, or tickets queued |
+| Worker CPU lower than Mac CPU by at least | 20 points | no | On its own it also asks when the Mac is nearly idle (30 % vs. 5 %) |
+
+Several available workers → offer the one with the lowest CPU.
+
+| Metric | How |
+|---|---|
+| Mac CPU | App samples `host_statistics` (`HOST_CPU_LOAD_INFO`) ticks every 2 s; busy = everything except idle |
+| Worker | App keeps one SSH session per enabled worker running a small shell loop: every 5 s `/proc/stat`, `MemAvailable`, `df`. The loop ends when the connection closes |
+| Worker CPU | busy = total − idle − iowait, as a share of all cores |
+| Average | Tick difference over the last 30 s. Fewer than 10 s of data = unknown = rule not met |
+| Stale | No sample for 20 s → unavailable. Reconnect with back-off, 5 s to 60 s. After Mac wake: start over |
+
+### 12.4 Asking the agent
+
+| Case | Hook result |
+|---|---|
+| Heavy command without cgate, no offer | Deny with the `cgate run` line, as today |
+| Heavy command without cgate, offer applies | The same single deny, with both lines: `--on <worker>` and `--local`. No extra round trip |
+| `cgate run` without `--on` / `--local` / `--ticket`, offer applies | Deny once with both lines |
+| `--on`, `--local` or `--ticket` present | Answered: pass through |
+| Several `cgate run` in one line | One offer for the line; the flag goes on each of them |
+
+Offer text: worker and reason with numbers, both command lines, and: file changes are not copied back; put redirections outside the quotes (`cgate run … -- '<cmd>' > /tmp/x.log 2>&1`), otherwise the log stays in the container.
+
+| Topic | Rule |
+|---|---|
+| No repeats | Key = session, agent, worktree, command. After an offer, the same key is not asked again for 30 min, also if the agent ignored it. If the answer was `--on`, a later run may be offered again |
+| Which project | The worktree of the hook's `cwd`; if the line starts with `cd <dir> &&`, the worktree of `<dir>`. cgate uses the same rule |
+| No project config yet | Asked once: set it up (`cgate offload init`), `cgate offload never`, or `--local` = ask again in 7 days |
+| Never offered | Patterns `xcodebuild`, `xcrun`, `swift`, `docker` (editable); local-only projects; repos with `Package.swift` or `*.xcodeproj` at the root unless they have a config; directories outside a git repo |
+| Hidden Mac tools | A script that calls `swift` internally is not recognised; its project must be marked local-only |
+| Project lookup | App reads the config outside the gate lock and caches it for 60 s. Slower than 100 ms → no offer, normal hook result |
+
+Interaction with slots and tickets:
+
+| Case | Behaviour |
+|---|---|
+| `--local` | Normal local run: slot, ticket or `--wait` as today |
+| `--on`, worker full or rules fail | Exit 80. With `--wait`: check again every 5 s until it starts or the gate goes off; no FIFO on workers in v1 |
+| `--on` with `--ticket` | Usage error (64): tickets are for local slots |
+| Local ticket exists, agent chooses `--on` | The ticket stays (it may be meant for another command) and expires if unclaimed |
+| Busy (75) while a worker is available | Message also names `--on <worker>` (S) |
+| `--on` without an offer | Allowed. Availability rules apply, offer rules don't |
+| Worker changes between offer and start | `acquire` checks the rules again, then cgate checks Docker, RAM and disk over SSH. Failure → 80, nothing ran |
+| Gate off, any level | Also applies to workers: new runs 76, soft and hard stop reach worker jobs |
+| App not running | `--on` → 80 (slots and rules can't be checked). Running jobs continue and re-register as today |
+
+### 12.5 Workspace, sync and project config
+
+```
+~/offload/                        0700, with marker file .cgate-root
+  <project>-<hash>/               hash = first 8 hex of SHA-256(worktree path)
+    .cgate-workspace              marker: worktree path, created, last used
+    manifest                      file list of the last sync
+    src/                          the synced worktree
+  .cache/<project>/<name>/        caches shared by the project's worktrees
+```
+
+| Topic | Rule |
+|---|---|
+| What is copied | Tracked files + untracked non-ignored files + ignored env files (`.env*`, `*.env`; patterns editable), except inside `node_modules` and `.venv` |
+| Env files | Copied on the user's decision: workers are the user's own machines on the same LAN. Mode 0600. Never logged, never part of an image build. Deleted with the workspace |
+| Other ignored files | Not copied, e.g. service-account JSON keys. Add a pattern if a job needs them |
+| Deletions | `rsync --delete` has no effect with an explicit file list, so cgate deletes what is in the old manifest but not in the new one. Files created on the worker (`.venv`, `node_modules`) survive |
+| rsync version | macOS ships openrsync (compatible with 2.6.9): only options it supports, verified in M1 |
+| `.git` | Not copied. In a linked worktree it is only a pointer to a Mac path |
+| Paths | `src/` is mounted at the same absolute path as on the Mac, so absolute paths into the worktree keep working |
+| One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks for a running container of that workspace |
+| Cleanup | Before each run and daily: remove workspaces unused for 7 days, and the oldest beyond 3 per worker. finara alone has about 60 worktrees, at roughly 0.4 GB of dependencies each |
+| Cleanup safety | Only direct children of `~/offload` with a valid marker, no symlinks, no running container. `~/offload` exists without `.cgate-root` → refuse to use it |
+| Docker cleanup | Only containers, networks and images with the cgate label. Never `docker system prune` |
+
+Project config, first match wins:
+
+1. `.cgate.json` in the worktree (shared through git)
+2. `~/Library/Application Support/ComputeManager/projects/<id>.json`, where id comes from the git common dir, so one file covers all worktrees
+
+The second place is needed: a committed file only exists on branches that already contain it. The pilot uses it, so finara itself doesn't change.
+
+| Field | Meaning |
+|---|---|
+| `offload` | `false` = local-only |
+| `image` or `dockerfile` | Dockerfile is built on the worker without a build context, so no project files or secrets get into layers |
+| `setup` | `[{run, inputs[]}]`: runs in the container when one of the input files changed, e.g. lockfiles |
+| `before` | Commands before every run, e.g. migrations |
+| `env` | Plain values. Secrets belong in env files |
+| `caches` | `{name: container path}` |
+| `services` | `{name: {image, env, memory, readyCommand}}`, reachable by name on a private network, fresh for every run |
+| `artifacts` | Paths to fetch after the run |
+
+No free-form Docker options, host mounts or published ports. Unknown fields are an error.
+
+### 12.6 Remote run
+
+| Step | What happens |
+|---|---|
+| 1 Acquire | `acquire` with `worker` → rules and slot checked → worker lease |
+| 2 Prepare | Check the worker, sync, build the image if needed, start services, run `setup` and `before`. Own limit of 20 min; the job's `--max` starts with step 3 |
+| 3 Start | Detached container, name and label carry the job id, no restart policy. A detached watchdog on the worker stops it at max + grace |
+| 4 Follow | `docker logs -f` over SSH, stdout and stderr kept separate. Heartbeats to the app as today |
+| 5 Finish | Exit code from `docker inspect`; fetch artifacts; remove container, services and network; `release` |
+
+| Topic | Rule |
+|---|---|
+| Container | `--cpus` 6 and 3 GB RAM by default (per worker), no extra swap, process limit 2048, all capabilities dropped, `no-new-privileges`, runs as the SSH user's uid, own network |
+| RAM limit | Covers the whole job: services get their declared `memory`, the rest goes to the job container |
+| Out of memory | Reported as such, with the container's exit code (137) |
+| Command | One argument = shell line via `sh -c`, several = argv, as for local runs. The Mac's environment is not passed on |
+| SSH drop | cgate reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace → exit 81 |
+| Soft stop | Notice only, as today |
+| Hard stop, kill, walltime, Ctrl-C | `docker stop -t 5`, retried while the worker is unreachable; exit codes 77 / 78 / 128+n as today |
+| cgate dies | App reaps the lease and stops the container over SSH |
+| Mac off, asleep or offline | The job continues to at most max + grace, then the watchdog stops it. Leftovers are removed on the next contact |
+| Artifacts | Into `~/Library/Caches/ComputeManager/artifacts/<job>/`; cgate prints the path; deleted after 7 days |
+
+### 12.7 Data model and protocol
+
+`offload.json` next to `gate.json`, because an older `cgate` writes back the whole `GateSettings` and would drop fields it doesn't know.
+
+| Record | Fields |
+|---|---|
+| OffloadSettings | enabled, offerRules, neverPatterns[], envPatterns[], workers[] |
+| OfferRules | macCpu {on, percent}, noFreeSlot {on}, cpuDifference {on, points} |
+| Worker | id, name, sshHost, enabled, slots, cpus, memoryGB, availability {cpu, ram, disk: each {on, value}} |
+| ProjectAnswer | project id, never or askAgainAt, reason |
+| In memory | metrics per worker, recent offers |
+
+| Protocol change | Old app + new cgate | New app + old cgate |
+|---|---|---|
+| `acquire`: optional `worker`, `workspace` | Field ignored, local slot granted. cgate sees no `worker` in the reply, releases and exits 80 ("app too old") | Never sent |
+| `granted`: optional `worker`; new kind `workerUnavailable` | — | Only sent for requests with `worker` |
+| `heartbeat`: optional `phase` (preparing / running) | Ignored | Missing = running |
+| `Lease`, `GateStatus`: optional worker fields | Missing = local | Ignored |
+| New ops `offloadStatus`, `setOffload`, `offloadAnswer` | `unknownOp` → "app too old" | Never sent |
+| Offer | — | Reuses `deny`, so no new hook kind is needed |
+
+GateCore changes: every use of `leases` for slots, holds and ETAs counts local leases only; `startedAt` moves once, when `phase` changes to running.
+
+CLI: `cgate run [--on <worker> | --local] …`, `cgate offload status | init | never [<reason>] | reset | cleanup`.
+
+### 12.8 Settings UI
+
+Settings gets two tabs: General (today's content) and Offload.
+
+```
+Offload                                            [on]
+Offer a worker when any of these applies
+  [x] Mac CPU above                                70 %
+  [x] No free slot on this Mac
+  [ ] Worker CPU lower than Mac by at least        20 points
+
+Workers                                           [+] [-]
+  ubuntu1      available · CPU 12 % · 3.7 GB · 12 GB free
+    Enabled [x]   SSH host [ubuntu1]   [Test connection]
+    Available only if all of these apply
+      [x] CPU below                                50 %
+      [x] Free RAM at least                        3 GB
+      [x] Free disk at least                       8 GB
+    Slots 1    CPU limit 6    RAM limit 3 GB
+
+Never offload   xcodebuild, xcrun, swift, docker
+Env files       .env*, *.env
+Projects        finara: set up · computemanager: local only  [Reset]
+```
+
+An unavailable worker shows the failing rule, e.g. "unavailable: 2.1 GB RAM free, needs 3 GB".
+
+### 12.9 Security
+
+| Topic | Measure |
+|---|---|
+| SSH | User's existing config and key; `BatchMode`, strict host key check, no agent forwarding. The app stores no credentials |
+| Worker access | The SSH user is in the `docker` group, which equals root on the worker. Job containers get no socket and no host mounts outside `~/offload` |
+| Quoting | Commands and paths go to the remote shell through one tested quoting function; worker names and hosts are validated and can't start with `-` |
+| Env files | Readable by the job and by root on the worker. Copies stay until cleanup, at most 7 days after the last use while the worker is reachable |
+| Network | Containers may reach the internet and LAN (dependency installs). No published ports |
+| Logs | Worker name, job id, phase, exit code. No env values or file contents, commands at most 60 characters |
+
+### 12.10 Pilot: finara
+
+| Finding | Consequence |
+|---|---|
+| `scripts/check.sh` = pytest, `pnpm check`, `pnpm test:unit` | Candidate for one job container |
+| Tests need PostgreSQL 16 with migrations, no SQLite fallback | Service `postgres:16`, migrations in `before`, `FINARA_DATABASE_URL` in `env` |
+| Needs `.venv` with Python 3.13, plus Node 22 and pnpm 10 | Own Dockerfile; the existing images are separate and contain no test dependencies |
+| `check.sh` calls git only if `FINARA_DATABASE_URL` is unset | Works without `.git` |
+| No env file needed for these checks | `.keys.env` is ignored by git and matches the pattern, so it is copied where it exists |
+| `--e2e` needs browsers, API and web server | Not in the pilot |
+| RAM use of `check.sh` is unknown | Measure first in M1; 3 GB including PostgreSQL is an assumption |
+
+Success: the same commit gives the same result on both machines, and run times are recorded for a first and a repeated run.
+
+### 12.11 Tests and milestones
+
+| Area | Tests |
+|---|---|
+| Rules | Each rule on/off and at its limit, all vs. any, stale and missing metrics, injected clock |
+| Hook | Every row of §12.4, no repeat within 30 min, chains, leading `cd`, latency with a slow project lookup |
+| Gate | Worker leases don't affect local slots, holds or ETAs; gate levels; reattach; reap stops the container |
+| Protocol | Old and new JSON in both directions |
+| Sync | File list, deletions, symlinks, odd file names, env modes; cleanup never touches unmarked directories |
+| Remote | Fake `ssh`/`rsync` in unit tests. Opt-in e2e against ubuntu1: exit codes, SSH drop, kill, walltime, watchdog with cgate killed, out of memory |
+
+| Milestone | Content |
+|---|---|
+| M1 | Manual `--on`: config file, sync, remote run, stop and watchdog, cleanup, worker slots, finara pilot. Workers configured in `offload.json`; RAM and disk checked once before the start |
+| M2 | Metrics, availability and offer rules, hook offer, saved answers, skill text |
+| M3 | Settings tab, menu status |
+
+Before M1: free disk space on ubuntu1 (about 10 GB of Docker build cache is reclaimable) and commit the pending `nice` change, which touches the same files.
+
+### 12.12 Open decisions
+
+| # | Question | Recommended default |
+|---|---|---|
+| O8 | Does "No more" / Meeting also block workers? | Yes: off means off. Alternative: allow workers, since they don't load the Mac |
+| O9 | Is the "worker CPU lower than Mac" rule on from the start? | No, it would ask very often |
+| O10 | May jobs use most of ubuntu1 (6 of 8 cores, 3 GB RAM)? | Yes, with one slot |
+| O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 3 workspaces |
