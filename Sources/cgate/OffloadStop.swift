@@ -12,6 +12,7 @@ extension OffloadCommand {
     }
 
     func stop(_ job: UUID?) -> Int32 {
+        let began = Date()
         var workspace: String?
         if job == nil {
             guard let p = Project.locate(cwd) else {
@@ -22,13 +23,23 @@ extension OffloadCommand {
         }
         // Before looking at the worker. Without the app no new run can start, but what is left on
         // the worker can still be removed.
-        let before = ask()
+        let before: OffloadStatus?
+        switch ask() {
+        case .status(let s): before = s
+        case .notRunning:
+            before = nil
+            err("cgate: \(CgateMessage.appNotRunning); looking only at the workers")
+        case .failed(let why):
+            // Without its leases a new run can't be told apart; a given id is exact anyway.
+            guard job != nil else { err("cgate: \(why); nothing was stopped"); return 1 }
+            before = nil
+            err("cgate: \(why); looking only at the workers")
+        }
         if let p = before?.problem { err("cgate: \(p)"); return 1 }
         guard let settings = before?.settings ?? (try? OffloadSettings.load(path: settingsFile)) else {
             err("cgate: \(settingsFile) can't be read")
             return 1
         }
-        if before == nil { err("cgate: \(CgateMessage.appNotRunning); looking only at the workers") }
         let leases = (before?.leases ?? []).filter { job != nil ? $0.jobId == job : $0.workspace == workspace }
         let workers = settings.workers.filter { w in
             w.problem == nil && (leases.isEmpty || leases.contains { $0.worker == w.name })
@@ -38,9 +49,9 @@ extension OffloadCommand {
             return 1
         }
 
-        var (stopped, unknown, failed) = (false, false, false)
+        var (stopped, unknown, failed, leftOut) = (false, false, false, false)
         for w in workers {
-            let here = leases.filter { $0.worker == w.name }
+            var here = leases.filter { $0.worker == w.name }
             var ids = here.map(\.jobId)
             if let job {
                 ids = [job]
@@ -48,14 +59,24 @@ extension OffloadCommand {
                 let look = shell.run(RemoteScripts.jobs(workspace: workspace!), on: w, timeout: 60)
                 if let r = look, r.code == 0 {
                     var found = (RemoteOutput.parse(r.output)["jobs"] ?? "").split(separator: " ").compactMap { UUID(uuidString: String($0)) }
-                    if let before {
-                        guard let after = ask() else {
-                            err("cgate: Compute Manager stopped answering; nothing was stopped")
-                            return 1
+                    switch ask() {
+                    case .status(let after):
+                        let more = after.leases.filter { l in
+                            l.worker == w.name && l.workspace == workspace && !here.contains { $0.jobId == l.jobId }
                         }
-                        // Began after this command: not the job it was meant for.
-                        let new = Set(after.leases.map(\.jobId)).subtracting(before.leases.map(\.jobId))
-                        found.removeAll { new.contains($0) }
+                        // Began after this command: not the job it was meant for. An older one has
+                        // only registered again, after a restart of the app.
+                        let new = more.filter { $0.startedAt >= began }.map(\.jobId)
+                        here += more.filter { $0.startedAt < began }
+                        for id in found where new.contains(id) {
+                            leftOut = true
+                            out("job \(RemoteScripts.id(id)) on \(w.name): not stopped, it began after this command")
+                        }
+                        found.removeAll(where: new.contains)
+                    case .notRunning where before == nil: break
+                    case .notRunning, .failed:
+                        err("cgate: Compute Manager stopped answering; nothing \(stopped ? "more " : "")was stopped")
+                        return 1
                     }
                     ids += found.filter { !ids.contains($0) }
                 } else if let r = look, r.code != 255 {
@@ -82,16 +103,25 @@ extension OffloadCommand {
         if failed { return 1 }
         // For a given id one answer is enough; a worker that is away has nothing to do with it then.
         if unknown, job == nil || !stopped { return CgateExit.workerLost }
-        if !stopped {
+        if !stopped, !leftOut {
             out("nothing to stop: " + (job.map { "no job \(RemoteScripts.id($0))" } ?? "no job of this worktree")
                 + " on " + workers.map(\.name).joined(separator: ", "))
         }
         return 0
     }
 
-    private func ask() -> OffloadStatus? {
-        if case .offloadStatus(let s)? = try? link.call(.offloadStatus) { return s }
-        return nil
+    private enum Answer { case status(OffloadStatus), notRunning, failed(String) }
+
+    /// Only a refused connection means that the app isn't running.
+    private func ask() -> Answer {
+        do {
+            if case .offloadStatus(let s) = try link.call(.offloadStatus) { return .status(s) }
+            return .failed(CgateMessage.appTooOld)
+        } catch SocketError.syscall("connect", _) {
+            return .notRunning
+        } catch {
+            return .failed(error is WireError ? CgateMessage.appTooOld : "Compute Manager doesn't answer (\(error))")
+        }
     }
 
     /// The running `cgate run` is asked first: it ends its own steps and reports why. Then
@@ -122,8 +152,11 @@ extension OffloadCommand {
     private func leaseGone(_ id: UUID, within limit: TimeInterval) -> Bool {
         let end = Date().addingTimeInterval(limit)
         while true {
-            guard let s = ask() else { return true }  // the app is gone, and the lease with it
-            if !s.leases.contains(where: { $0.jobId == id }) { return true }
+            switch ask() {
+            case .status(let s): if !s.leases.contains(where: { $0.jobId == id }) { return true }
+            case .notRunning: return true  // the lease is gone with the app
+            case .failed: break
+            }
             guard Date() < end else { return false }
             Thread.sleep(forTimeInterval: 0.2)
         }

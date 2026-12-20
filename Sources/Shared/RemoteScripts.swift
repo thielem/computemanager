@@ -279,7 +279,7 @@ public enum RemoteScripts {
             still_wanted
             # A cleanup by 0.2.0 may take it away at any point: try again then.
             vanished() { [ ! -e "$d" ] && echo busy=1; }
-            lock 30 || { echo busy=1; return 0; }
+            lock 30 || { printf 'busy=1\ncleaning=1\n'; return 0; }
             [ ! -L "$d" ] || die "the workspace is a symlink"
             if [ ! -e "$d" ]; then
               mkdir "$t" "$t/src" "$t/home" "$t/stamps" &&
@@ -295,7 +295,7 @@ public enum RemoteScripts {
             if in_use "$ws"; then echo busy=1; print_holder; return 0; fi
             set_active "$job" "$(($(date +%s) + limit))" || { vanished && return 0; die "can't write to the workspace"; }
             unlock
-            rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-*
+            rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-* "${root:?}/${ws:?}"/incoming*
             ids=$(docker ps -aq --filter "label=cgate.workspace=$ws") || { remove_job; die "Docker is not usable"; }
             nets=$(docker network ls -q --filter "label=cgate.workspace=$ws")
             still_wanted  # after listing: what a later run creates is not in the lists
@@ -320,6 +320,15 @@ public enum RemoteScripts {
             """#, ["ws": workspace, "job": id(job)])
     }
 
+    /// Fails if the run no longer has its workspace: asked before something that isn't a script
+    /// (rsync) writes into it.
+    public static func checkOwner(workspace: String, job: UUID) -> RemoteScript {
+        RemoteScript(#"""
+            usable "$root/$ws" || die "workspace missing"
+            still_ours
+            """#, ["ws": workspace, "job": id(job)])
+    }
+
     /// Delete `removed` from src/, then store `files` as the manifest (before the copy starts, so
     /// an interrupted copy is still covered). Never leaves src/, whatever a job put there.
     /// Changes nothing unless the whole input arrived: a short list would forget files for good.
@@ -328,7 +337,7 @@ public enum RemoteScripts {
         let (gone, kept) = (nulList(removed), nulList(files))
         return RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
-            local src f p rest part in="$root/$ws/incoming"
+            local src f p rest part in="$root/$ws/incoming-$job"
             cat > "$in" && [ "$(($(wc -c < "$in")))" -eq "$total" ] || { rm -f -- "${in:?}"; die "the file list did not arrive completely"; }
             still_ours
             src=$(cd -P -- "$root/$ws/src" && pwd -P) && [ -n "$src" ] || die "workspace missing"

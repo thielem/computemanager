@@ -114,6 +114,9 @@ public enum CgateMessage {
             + "(\(h.state == .ended ? "free it now" : "stop it"): `cgate offload stop \(id)`)"
     }
 
+    /// Reason of a `workerUnavailable`: the lock of the cleanup could not be taken in time.
+    public static let workerCleaning = "the worker is busy cleaning up old workspaces"
+
     /// Exit 78: ended by `cgate offload stop` or the ✕ in the app.
     public static func jobStopped(_ worker: String) -> String {
         "stopped: the job on \(worker) was ended with `cgate offload stop` or in Compute Manager. It has no result"

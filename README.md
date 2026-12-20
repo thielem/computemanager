@@ -70,7 +70,7 @@ The heavy-command patterns are editable in the app's settings. Matching details 
 | `cgate fan auto\|performance\|max` | Set the fan mode (needs the app running) |
 | `cgate nice off\|<0-19>` | Reprioritize heavy jobs: run `cgate run` jobs (and their children) with `nice -n`. 10 = moderate (recommended), 19 = lowest priority, off = unchanged (default). Same as the Settings toggle |
 | `cgate run --on <worker> …` | Run the command in a container on another machine (experimental, see [design §12](docs/design.md)). Workers are listed in `~/Library/Application Support/ComputeManager/offload.json` |
-| `cgate offload status\|init\|never\|reset\|cleanup` | Workers and this project's offload config |
+| `cgate offload status\|init\|never\|reset\|stop\|cleanup` | Workers and this project's offload config |
 | `cgate hook` | Claude Code hook entry point (reads hook JSON on stdin) |
 
 | Exit | Meaning |

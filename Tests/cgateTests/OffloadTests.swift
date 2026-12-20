@@ -654,7 +654,7 @@ private func workspaces(_ f: FakeWorker) throws -> Set<String> {
         let g = try filled(7)
         g.touch("locked")
         #expect(g.sh(RemoteScripts.cleanup(all: false)).code == 0)
-        #expect(g.sh(claim).out == "busy=1\n")
+        #expect(g.sh(claim).out == "busy=1\ncleaning=1\n")
         #expect(try workspaces(g) == names([1, 2, 3, 4, 5, 6, 7]))
     }
 
@@ -750,7 +750,8 @@ private func workspaces(_ f: FakeWorker) throws -> Set<String> {
             let r = Exec.run([f.dir + "/bin/ssh", "w1", "bash --norc --noprofile -s"], stdin: script.stdin.dropLast(missing))
             #expect(r == .exited(3))
             #expect(f.sh(RemoteScripts.manifest(workspace: "p-00000001")).out == "gone\0stay\0")
-            #expect(fm.fileExists(atPath: ws + "/src/gone") && !fm.fileExists(atPath: ws + "/incoming"))
+            #expect(fm.fileExists(atPath: ws + "/src/gone"))
+            #expect(try !fm.contentsOfDirectory(atPath: ws).contains { $0.hasPrefix("incoming") })
         }
         #expect(f.sh(script).code == 0 && !fm.fileExists(atPath: ws + "/src/gone"))
         #expect(f.sh(RemoteScripts.applyManifest(workspace: "p-00000001", removed: [], files: [])).code == 0)

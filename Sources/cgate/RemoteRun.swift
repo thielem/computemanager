@@ -382,7 +382,8 @@ struct RemoteRunner {
                                                  prepareLimit: remote.prepareLimit), until: limit)
             guard c["claimed"] == "1" else {
                 progress.claimed = false
-                throw Failure.unavailable(CgateMessage.workspaceInUse(WorkspaceHolder(c)))
+                throw Failure.unavailable(c["cleaning"] == "1" ? CgateMessage.workerCleaning
+                                          : CgateMessage.workspaceInUse(WorkspaceHolder(c)))
             }
             try sync(limit: limit)
             ctx.stderr("cgate: " + log.line)
@@ -437,6 +438,8 @@ struct RemoteRunner {
                                                      files: list.manifest), until: limit)
                 var ok = true
                 for (files, flags) in [(list.files, "-rlpt"), (list.linkedEnv, "-Lpt")] where !files.isEmpty {
+                    // This process may have been frozen, and the job stopped meanwhile.
+                    try call(RemoteScripts.checkOwner(workspace: project.workspace, job: id), until: limit)
                     switch try rsync([flags, "--from0", "--files-from=-", project.worktree + "/",
                                       "\(worker.sshHost):offload/\(project.workspace)/src/"], files,
                                      cancelled: { monitor.cause != nil || Date() >= limit }) {

@@ -150,31 +150,65 @@ import Shared
         #expect(f.containers == ["cgate-" + RemoteScripts.id(next)] && active(f) == before && before != nil)
         // Late scripts of the old run don't write into the workspace either.
         for s in [RemoteScripts.applyManifest(workspace: ws, job: old, removed: [], files: ["x"]),
-                  RemoteScripts.manifest(workspace: ws, job: UUID()), RemoteScripts.protect(workspace: ws, job: old, files: ["x"])] {
+                  RemoteScripts.manifest(workspace: ws, job: UUID()), RemoteScripts.checkOwner(workspace: ws, job: old), RemoteScripts.protect(workspace: ws, job: old, files: ["x"])] {
             #expect(f.sh(s).out == "error=\(RemoteScripts.stopped)\n")
         }
         #expect(active(f) == before && f.containers.count == 1)
     }
 
     /// A run that begins between the question to the app and the look at the worker is left out.
-    @Test func aRunThatBeginsMeanwhileIsLeftOut() async throws {
+    /// One that registers again after a restart of the app is older, and is stopped.
+    @Test(arguments: [false, true]) func aRunThatBeginsMeanwhileIsLeftOut(_ older: Bool) async throws {
         let f = try FakeWorker()
         let job = try leftovers(f)  // stands for the new run: the app knows it only the second time
         let path = "/tmp/cm-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max)).sock"
         let asked = Lines(), ws = f.project.workspace
-        let lease = Lease(jobId: job, sessionId: "s", cwd: f.repo, command: "x", pid: getpid(), pgid: nil, startedAt: Date(),
+        let start = older ? Date(timeIntervalSinceNow: -60) : .distantFuture
+        let lease = Lease(jobId: job, sessionId: "s", cwd: f.repo, command: "x", pid: getpid(), pgid: nil, startedAt: start,
                           maxRuntimeSeconds: 60, autoWrapped: false, worker: "w1", workspace: ws, phase: .preparing)
         let server = GateServer(path: path) { req, _ in
-            guard case .offloadStatus = req else { asked.add("other"); return .failure(WireError(.unknownOp, "")) }
+            guard case .offloadStatus = req else { asked.add("kill"); return .failure(WireError(.unknownOp, "")) }
             asked.add("status")
             return .success(.offloadStatus(OffloadStatus(settings: OffloadSettings(workers: [Worker(name: "w1")]),
-                                                         leases: asked.all.count > 1 ? [lease] : [])))
+                                                         leases: asked.all.count == 2 ? [lease] : [])))
         }
         try server.start()
         defer { server.stop() }
         let r = await stop(f, GateLink(path: path))
-        #expect(r.code == 0 && r.out.hasPrefix("nothing to stop"), "\(r.out)")
-        #expect(asked.all == ["status", "status"] && f.containers.count == 2 && active(f) != nil)
+        let name = "job \(RemoteScripts.id(job)) on w1: "
+        if older {
+            #expect(r.code == 0 && r.out.hasPrefix(name + "had already ended; removed"), "\(r.out)")
+            #expect(asked.all.contains("kill") && f.containers.isEmpty && active(f) == nil)
+        } else {
+            #expect(r.code == 0 && r.out == name + "not stopped, it began after this command")
+            #expect(asked.all == ["status", "status"] && f.containers.count == 2 && active(f) != nil)
+        }
+    }
+
+    /// An app that answers with an error is running: without its leases only an exact id is safe.
+    @Test func anAppThatFailsIsNotAnAppThatIsOff() async throws {
+        let f = try FakeWorker()
+        try #"{"workers":[{"name":"w1"}]}"#.write(toFile: f.dir + "/offload.json", atomically: true, encoding: .utf8)
+        let job = try leftovers(f)
+        let path = "/tmp/cm-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max)).sock"
+        let server = GateServer(path: path) { _, _ in .failure(WireError(.unknownOp, "")) }
+        try server.start()
+        defer { server.stop() }
+        let r = await stop(f, GateLink(path: path))
+        #expect(r.code == 1 && r.out.contains("too old") && !r.out.contains("not running") && f.containers.count == 2, "\(r.out)")
+        #expect(await stop(f, GateLink(path: path), job).code == 0)
+        #expect(f.containers.isEmpty)
+    }
+
+    /// Only the lock is taken: say so, and `--wait` goes on.
+    @Test func waitsForACleanup() async throws {
+        let (f, h) = (try FakeWorker(), try harness())
+        try f.config(Self.simple); try f.put("a", "a"); f.touch("locked")
+        let go = run(h, f, "exit 5", wait: true)
+        async let code = offPool(go)
+        #expect(await eventually(20) { h.stderr.all.contains { $0.contains(CgateMessage.workerCleaning) } }, "\(h.stderr.all)")
+        f.remove("locked")
+        #expect(await code == 5 && !h.stderr.all.contains { $0.contains("in use") })
     }
 
     @Test func contactLost() async throws {
