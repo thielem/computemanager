@@ -81,7 +81,9 @@ struct OffloadCommand {
               before     ["python migrate.py"]  before every run
               caches     {"uv": "\(ContainerSpec.home)/.cache/uv"}  kept between runs, shared by all worktrees
               services   {"db": {"image": "postgres:16", "env": {}, "memory": "512m", "readyCommand": "pg_isready"}}
+                         "command": ["server", "/data"] in a service: arguments for its image's entrypoint
               artifacts  ["dist"]  copied back after the run, never into the worktree
+              "envFiles": false   don't copy env files that git ignores (.env*, *.env); copies of earlier runs are deleted
               "offload": false  marks the project as local-only
             """)
         return 0
@@ -134,7 +136,7 @@ struct OffloadCommand {
         guard let s = workers() else { return 1 }
         var code: Int32 = 0
         for w in s.settings.workers where w.problem == nil {
-            guard let r = shell.run(RemoteScripts.cleanup(all: all), on: w, timeout: 300), r.code == 0 else {
+            guard let r = shell.run(RemoteScripts.cleanup(all: all, minDisk: w.availability.diskGB), on: w, timeout: 300), r.code == 0 else {
                 err("\(w.name): cleanup failed")
                 code = 1
                 continue

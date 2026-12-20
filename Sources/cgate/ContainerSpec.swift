@@ -110,12 +110,13 @@ struct ContainerSpec {
     }
 
     /// Services keep their image's user; official images start as root and drop to their own
-    /// user, which needs these capabilities.
+    /// user, which needs these capabilities. Docker reads no options after the image, so `command`
+    /// can't add any.
     var services: [(name: String, arguments: [String], ready: String?)] {
         config.services.sorted { $0.key < $1.key }.map { n, s in
             (n, base(name: "\(name)-svc-\(n)", aux: true, cpus: s.cpus, memoryMB: s.memoryMB)
                 + ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"].flatMap { ["--cap-add", $0] }
-                + ["--network-alias", n] + env(s.env) + [s.image], s.readyCommand)
+                + ["--network-alias", n] + env(s.env) + [s.image] + s.command, s.readyCommand)
         }
     }
 

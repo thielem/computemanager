@@ -40,6 +40,8 @@ The user's machine has a limited number of slots for heavy runs. Respect it.
   - Runs in a Linux container on a copy of the worktree, including uncommitted files. Changes there
     are **not** copied back, so don't offload formatters, code generation or lockfile updates.
     No `.git`, no Docker, no macOS tools there.
+  - Env files that git ignores are copied too, unless the project config says `"envFiles": false`.
+    If a job then misses one, say so; don't change the setting yourself.
   - Put redirections outside the quotes, otherwise the file stays in the container.
   - Not together with `--ticket`. `--wait` tries again while the worker is busy or unreachable.
     Give `--max` generously: it counts from the start of the command, not the preparation.

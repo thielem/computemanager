@@ -53,9 +53,10 @@ public enum Defaults {
     public static let offloadWatchdogMargin: TimeInterval = 30
     /// `cgate run --on --wait`: pause between tries.
     public static let offloadRetryInterval: TimeInterval = 5
-    /// Workspaces unused for this long are deleted, and the oldest beyond `offloadMaxWorkspaces`.
+    /// Workspaces unused for this long are deleted, and the least recently used
+    /// beyond `offloadMaxWorkspaces` or while the worker's free disk is below its availability rule.
     public static let offloadWorkspaceAge: TimeInterval = 7 * 86400
-    public static let offloadMaxWorkspaces = 3
+    public static let offloadMaxWorkspaces = 5
     /// Ignored files that are copied anyway (matched against the file name).
     public static let offloadEnvPatterns = [".env*", "*.env"]
 

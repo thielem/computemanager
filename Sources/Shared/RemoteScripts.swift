@@ -31,10 +31,15 @@ public enum RemoteScripts {
           IFS= read -r first < "$1/.cgate-workspace" || return 1
           [ "$first" = cgate-workspace ]
         }
+        # is_active <directory>: a run has claimed it.
+        is_active() {
+          local id until
+          read -r id until 2>/dev/null < "$1/active" && [ "${until:-0}" -gt "$(date +%s)" ] 2>/dev/null
+        }
         # Being prepared or running. If Docker can't be asked: assume yes.
         in_use() {
-          local id until ids
-          if read -r id until 2>/dev/null < "$root/$1/active" && [ "${until:-0}" -gt "$(date +%s)" ] 2>/dev/null; then return 0; fi
+          local ids
+          ! is_active "$root/$1" || return 0
           ids=$(docker ps -q --filter "label=cgate.workspace=$1" 2>/dev/null) || return 0
           [ -n "$ids" ]
         }
@@ -49,11 +54,22 @@ public enum RemoteScripts {
         remove_ws() {
           usable "$1" || return 1
           local t="$root/.trash.${1##*/}.$$"
-          mv -- "$1" "$t" && purge "$t" && printf 'removed=%s\n' "${1##*/}"
+          mv -- "$1" "$t" || return 1
+          # Claimed between the check and the renaming: give it back.
+          if is_active "$t" && [ ! -e "$1" ] && mv -- "$t" "$1"; then return 1; fi
+          purge "$t" && printf 'removed=%s\n' "${1##*/}"
         }
-        # cleanup_ws <workspace to keep> <max count> <max age, minutes>
+        # low_disk <KB>: less is free where the workspaces are. 0 = never; also if unknown.
+        low_disk() {
+          local free
+          [ "$1" -gt 0 ] || return 1
+          free=$(df -Pk "$root" 2>/dev/null | awk 'NR==2 {print $4}')
+          [ -n "$free" ] && [ "$free" -lt "$1" ] 2>/dev/null
+        }
+        # cleanup_ws <workspace about to be used, or empty> <max count> <max age, minutes> <min free disk, KB>
+        # The count includes the one about to be used, even if it doesn't exist yet.
         cleanup_ws() {
-          local keep=$1 max=$2 age=$3 d name n=0 m
+          local keep=$1 max=$2 age=$3 min=$4 d name n=0 m
           for d in "$root"/.trash.*; do purge "$d"; done
           find "$root" -maxdepth 1 -type f -name '.gone-*' -mmin +60 -exec rm -f -- {} +
           for d in "$root"/*; do
@@ -62,12 +78,13 @@ public enum RemoteScripts {
             [ "$age" -eq 0 ] || [ -n "$(find "$d/.cgate-workspace" -prune -mmin "+$age" 2>/dev/null)" ] || continue
             remove_ws "$d"
           done
-          while IFS= read -r m; do
+          for d in "$root"/*; do usable "$d" && n=$((n + 1)); done
+          [ -z "$keep" ] || usable "$root/$keep" || n=$((n + 1))
+          while IFS= read -r m; do  # least recently used first
+            [ "$n" -gt "$max" ] || low_disk "$min" || break
             d=${m%/.cgate-workspace}; name=${d##*/}
-            usable "$d" || continue
-            n=$((n + 1))
-            [ "$n" -gt "$max" ] && [ "$name" != "$keep" ] && ! in_use "$name" && remove_ws "$d"
-          done < <(ls -t "$root"/*/.cgate-workspace 2>/dev/null)
+            usable "$d" && [ "$name" != "$keep" ] && ! in_use "$name" && remove_ws "$d" && n=$((n - 1))
+          done < <(ls -tr "$root"/*/.cgate-workspace 2>/dev/null)
           return 0
         }
         # mkdirs <path below $HOME>: creates it. Follows links only inside src/ and home/.
@@ -120,8 +137,14 @@ public enum RemoteScripts {
 
         """#
 
-    /// Create the root if needed, clean up, report capacity.
-    public static func probe(keep: String, maxWorkspaces: Int = Defaults.offloadMaxWorkspaces,
+    /// The worker's disk rule in KB, rounded up; 0 = off.
+    static func minKB(_ disk: OffloadLimit) -> String {
+        disk.on && disk.value > 0 ? String(Int((min(disk.value, 1e9) * 1_048_576).rounded(.up))) : "0"
+    }
+
+    /// Create the root if needed, clean up, report capacity. `minDisk`: the worker's availability
+    /// rule, so a run is not refused for disk space that idle workspaces take.
+    public static func probe(keep: String, minDisk: OffloadLimit, maxWorkspaces: Int = Defaults.offloadMaxWorkspaces,
                              maxAge: TimeInterval = Defaults.offloadWorkspaceAge,
                              meminfo: String = "/proc/meminfo") -> RemoteScript {
         RemoteScript(#"""
@@ -133,10 +156,11 @@ public enum RemoteScripts {
             if [ ! -e "$root" ]; then mkdir -m 700 "$root" && : > "$root/.cgate-root" || die "can't create ~/offload"; fi
             root_ok || die "~/offload exists but was not created by cgate"
             chmod 700 "$root"
-            cleanup_ws "$keep" "$max" "$age"
+            cleanup_ws "$keep" "$max" "$age" "$min"
             capacity "$root"
             printf 'cpus=%s\nuid=%s\ngid=%s\nhome=%s\n' "$(nproc)" "$(id -u)" "$(id -g)" "$HOME"
-            """#, ["keep": keep, "max": String(maxWorkspaces), "age": String(Int(maxAge / 60)), "meminfo": meminfo])
+            """#, ["keep": keep, "max": String(maxWorkspaces), "age": String(Int(maxAge / 60)),
+                 "min": minKB(minDisk), "meminfo": meminfo])
     }
 
     /// Capacity only, changes nothing (`cgate offload status`).
@@ -151,11 +175,11 @@ public enum RemoteScripts {
     }
 
     /// Delete old workspaces; `all`: every workspace not in use, and the caches if none is.
-    public static func cleanup(all: Bool) -> RemoteScript {
+    public static func cleanup(all: Bool, minDisk: OffloadLimit) -> RemoteScript {
         RemoteScript(#"""
             [ -e "$root" ] || return 0
             root_ok || die "~/offload exists but was not created by cgate"
-            cleanup_ws "" "$max" "$age"
+            cleanup_ws "" "$max" "$age" "$min"
             local d busy=0
             if [ "$all" = 1 ]; then
               for d in "$root"/*; do usable "$d" && busy=1; done
@@ -166,7 +190,7 @@ public enum RemoteScripts {
 
             """# + prune,
             ["all": all ? "1" : "0", "max": all ? "0" : String(Defaults.offloadMaxWorkspaces),
-             "age": all ? "0" : String(Int(Defaults.offloadWorkspaceAge / 60))])
+             "age": all ? "0" : String(Int(Defaults.offloadWorkspaceAge / 60)), "min": minKB(minDisk)])
     }
 
     /// Only things with our label, and only what nobody can still be reading results from.
@@ -228,6 +252,7 @@ public enum RemoteScripts {
     /// Delete `removed` from src/, then store `files` as the manifest (before the copy starts, so
     /// an interrupted copy is still covered). Never leaves src/, whatever a job put there.
     /// Changes nothing unless the whole input arrived: a short list would forget files for good.
+    /// So would a file that can't be deleted (perhaps an env file): the sync fails then.
     public static func applyManifest(workspace: String, removed: [String], files: [String]) -> RemoteScript {
         let (gone, kept) = (nulList(removed), nulList(files))
         return RemoteScript(#"""
@@ -242,9 +267,12 @@ public enum RemoteScripts {
                 cd -P -- "$src/$p" 2>/dev/null || exit 0
                 case "$(pwd -P)/" in "$src"/*) ;; *) exit 0;; esac
                 f="./${f##*/}"
-                if [ -L "$f" ] || [ ! -d "$f" ]; then rm -f -- "${f:?}"; fi
+                if [ -L "$f" ] || [ ! -d "$f" ]; then
+                  rm -f -- "${f:?}" 2>/dev/null || { chmod u+rwx . && rm -f -- "${f:?}"; } || exit 1
+                fi
                 cd -P -- "$src" && [ "$p" != . ] && rmdir -p -- "$p" 2>/dev/null
-              ) </dev/null
+                exit 0
+              ) </dev/null || { rm -f -- "${in:?}"; die "can't delete src/$f"; }
             done < <([ "$gone" -eq 0 ] || head -c "$gone" "$in")
             tail -c "+$((gone + 1))" "$in" > "$root/$ws/manifest.new" && rm -f -- "${in:?}" && mv -f "$root/$ws/manifest.new" "$root/$ws/manifest" || die "can't write the manifest"
             """#, ["ws": workspace, "gone": String(gone.count), "total": String(gone.count + kept.count)], data: gone + kept)

@@ -353,7 +353,8 @@ struct RemoteRunner {
 
         private func prepare(limit: Date) throws -> ContainerSpec {
             log.begin("sync")
-            let p = try call(RemoteScripts.probe(keep: project.workspace, meminfo: remote.meminfo), until: limit)
+            let p = try call(RemoteScripts.probe(keep: project.workspace, minDisk: worker.availability.diskGB,
+                                                 meminfo: remote.meminfo), until: limit)
             if let why = Capacity.problem(p, worker.availability) { throw Failure.unavailable(why) }
             guard let uid = p["uid"], let gid = p["gid"], let home = p["home"], home.hasPrefix("/"),
                   let cpus = p["cpus"].flatMap(Double.init) else { throw Failure.failed("unexpected answer from the worker") }
@@ -412,7 +413,8 @@ struct RemoteRunner {
         private func sync(limit: Date) throws {
             for attempt in 0..<2 {
                 log.reset()
-                guard let list = FileList.build(worktree: project.worktree, envPatterns: envPatterns) else {
+                guard let list = FileList.build(worktree: project.worktree, envPatterns: envPatterns,
+                                                ignoredEnv: config.envFiles) else {
                     throw Failure.failed("can't list the files of \(project.worktree)")
                 }
                 let old = FileList.split(try callRaw(RemoteScripts.manifest(workspace: project.workspace), until: limit, stoppable: true))

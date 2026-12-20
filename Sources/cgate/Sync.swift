@@ -16,17 +16,22 @@ struct FileList: Equatable {
 
     static let skippedDirectories: Set<String> = ["node_modules", ".venv", ".git"]
 
-    static func build(worktree: String, envPatterns: [String]) -> FileList? {
+    /// `ignoredEnv` false: only what git doesn't ignore (`envFiles` in the project config).
+    static func build(worktree: String, envPatterns: [String], ignoredEnv: Bool = true) -> FileList? {
         let ls = ["/usr/bin/git", "-C", worktree, "ls-files", "-z", "--others", "--exclude-standard"]
         let skip = skippedDirectories.sorted().map { ":(exclude,glob)**/\($0)/**" }
         guard let normal = Exec.capture(ls + ["--cached"]),
-              let ignored = Exec.capture(ls + ["--ignored", "--", "."] + skip) else { return nil }
-        return select(normal: split(normal), ignored: split(ignored), envPatterns: envPatterns) { kind(worktree + "/" + $0) }
+              let ignored = ignoredEnv ? Exec.capture(ls + ["--ignored", "--", "."] + skip) : Data() else { return nil }
+        return select(normal: split(normal), ignored: split(ignored), envPatterns: envPatterns,
+                      linkedContent: ignoredEnv) { kind(worktree + "/" + $0) }
     }
 
     enum Kind { case file, link, linkToFile, other }
 
-    static func select(normal: [String], ignored: [String], envPatterns: [String], kind: (String) -> Kind) -> FileList {
+    /// `linkedContent` false: an env file that is a link stays a link. Its target may be a file
+    /// that has to stay here.
+    static func select(normal: [String], ignored: [String], envPatterns: [String], linkedContent: Bool = true,
+                       kind: (String) -> Kind) -> FileList {
         var list = FileList()
         var seen = Set<Data>()  // bytes: composed and decomposed names are equal as Strings
         func isEnv(_ p: String) -> Bool {
@@ -39,7 +44,7 @@ struct FileList: Equatable {
             case .file:
                 list.files.append(p)
                 if env { list.env.append(p) }
-            case .linkToFile where env: list.linkedEnv.append(p)
+            case .linkToFile where env && linkedContent: list.linkedEnv.append(p)
             case .link, .linkToFile: list.files.append(p)
             case .other: break  // deleted in the worktree, dangling link, submodule, nested repository
             }

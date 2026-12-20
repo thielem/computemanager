@@ -5,8 +5,10 @@ import Shared
 /// A worker on this Mac: `ssh` runs the real scripts with a temp HOME, `rsync` copies locally,
 /// `docker` is a small shell stand-in that runs the job natively in the synced src/.
 /// `dir/drop`: the next log connection breaks after the first line. `dir/down`: ssh fails.
-/// `dir/hold-rm`, `dir/hold-create`: that docker command waits until the file is gone.
+/// `dir/hold-rm`, `dir/hold-create`, `dir/hold-ps`: that docker command waits until the file is gone.
 /// `cutBefore` / `cutAfter`: the connection breaks before / after the worker ran a script.
+/// `dir/disk`: free GB without any workspace; each takes 1 GB. `dir/docker-disk`: same for Docker's disk.
+/// `dir/service-argv`: what services got after the image, NUL-separated.
 /// `dir/rsync-drop`: the next rsync fails. `dir/rsync-hold`: pulls wait until it is gone.
 final class FakeWorker: Sendable {
     let dir: String
@@ -61,6 +63,18 @@ final class FakeWorker: Sendable {
             exec /usr/bin/rsync "${args[@]}"
             """)
         try tool("nproc", "echo 8")
+        try tool("df", """
+            for last; do :; done
+            case "$last" in
+              */offload) f=disk; n=$(ls -d "$HOME"/offload/*-*/ 2>/dev/null | wc -l);;
+              /) f=docker-disk; n=0;;
+              *) f=none;;
+            esac
+            [ -e '\(base)/'$f ] || exec /bin/df "$@"
+            ! grep -q unknown '\(base)/'$f || exit 1
+            printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+            echo "/dev/x 1 1 $((($(cat '\(base)/'$f) - n) * 1048576)) 1% /"
+            """)
         try tool("date", #"case "$1" in -d) echo "$2" | grep -q '^2020-01-01 00:00:00 +0100$' && echo 1577833200;; *) exec /bin/date "$@";; esac"#)
         try tool("setsid", #"exec "$@""#)
         try tool("docker", "T='\(base)'\n" + Self.docker)
@@ -137,6 +151,7 @@ final class FakeWorker: Sendable {
         image) case "$*" in *-f*) cat "$T/image-id" 2>/dev/null || echo sha256:img;; esac;;
         build) cat > "$T/dockerfile";;
         ps)
+          hold ps
           case "$*" in *CreatedAt*) cat "$T/old-containers" 2>/dev/null; exit 0;; esac
           label=; for a; do case "$a" in label=*) label=${a#label=};; esac; done
           for d in "$S"/*; do
@@ -159,7 +174,7 @@ final class FakeWorker: Sendable {
           hold "$verb"
           shift; d=$S/$name; mkdir "$d" || exit 1
           printf %s "$labels" > "$d/labels"; printf %s "$src" > "$d/src"
-          if [ $detach = 1 ]; then echo running > "$d/status"; echo "$name"; exit 0; fi
+          if [ $detach = 1 ]; then echo running > "$d/status"; printf '%s\0' "$@" > "$T/service-argv"; echo "$name"; exit 0; fi
           printf '%s\0' "$entry" "$@" > "$d/argv"
           if [ $verb = run ]; then exec_job "$d"; rc=$?; rm -rf "${d:?}"; exit $rc; fi
           echo created > "$d/status";;

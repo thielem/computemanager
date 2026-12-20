@@ -473,19 +473,22 @@ Interaction with slots and tickets:
 
 | Topic | Rule |
 |---|---|
-| What is copied | Tracked files + untracked non-ignored files + ignored env files (`.env*`, `*.env`; patterns editable), except inside `node_modules` and `.venv` |
+| What is copied | Tracked files + untracked non-ignored files + ignored env files (`.env*`, `*.env`; patterns editable), except inside `node_modules` and `.venv`. With `"envFiles": false` in the project config: without the ignored env files |
 | Dangling links | Not copied: macOS rsync can't send them |
 | Linked env files | An env file that is a symlink to a file is copied as a file |
 | Env files | Copied on the user's decision: workers are the user's own machines on the same LAN. Mode 0600. Never logged, never part of an image build. Deleted with the workspace |
+| `"envFiles": false` | Per project, default `true`. Env files that git ignores are no longer copied. Those an earlier run copied into this workspace are in its manifest, so the next sync deletes them, before any step or the command starts; if one can't be deleted, the run ends with 80. Applies to all `envPatterns`. An env file that git tracks, or that is untracked and not ignored, is still copied like any other file (mode 0600); if it is a symlink, as a link and not as the content behind it. Not covered: workspaces of other worktrees until their next run or cleanup, and what a job itself wrote elsewhere, e.g. into a cache |
 | Other ignored files | Not copied, e.g. service-account JSON keys. Add a pattern if a job needs them |
-| Deletions | `rsync --delete` has no effect with an explicit file list, so cgate deletes what is in the old manifest but not in the new one. Files created on the worker (`.venv`, `node_modules`) survive |
+| Deletions | `rsync --delete` has no effect with an explicit file list, so cgate deletes what is in the old manifest but not in the new one. If a file can't be deleted, the sync fails (80) and the old manifest stays. Files created on the worker (`.venv`, `node_modules`) survive |
 | rsync version | macOS ships openrsync (compatible with 2.6.9). `--files-from` and `--from0` work against rsync 3.2 on the worker (verified). Both treat list entries starting with `#` or `;` as comments, so every entry gets a `./` prefix |
 | Incomplete transfers | The worker stores the file list first and checks its length; a list cut off on the way changes nothing |
 | Directories | Mount points and the working directory are created as the SSH user before the container exists; a symlink in such a path is followed only if it stays inside `src/` or `home/` |
 | `.git` | Not copied. In a linked worktree it is only a pointer to a Mac path |
 | Paths | `src/` is mounted at the same absolute path as on the Mac, so absolute paths into the worktree keep working |
 | One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks `active` and for a running container of that workspace |
-| Cleanup | Before each run and daily: remove workspaces unused for 7 days, and the oldest beyond 3 per worker. finara alone has about 60 worktrees, at roughly 0.4 GB of dependencies each |
+| Cleanup | Before each run and daily: remove workspaces unused for 7 days; then the least recently used until at most 5 are left, including the one the run is about to use; then more of them while disk space is low. finara alone has about 60 worktrees, at roughly 0.4 to 0.6 GB each |
+| Low disk | Less free than the worker's availability rule "Free disk at least" (default 8 GB) on the filesystem of `~/offload`. No separate setting: below this value the worker refuses the run anyway, so idle copies go exactly when they would block it. Rule switched off = no cleanup for disk space. Docker's own filesystem, if it is another one, doesn't count: deleting workspaces frees nothing there. If nothing idle is left and it is still too little, the run is refused as before (80) |
+| Never removed for count or space | Workspaces in use, and the one about to be used. One that a run claims while the cleanup is removing it is put back. So there can be more than 5 while several are in use |
 | Cleanup safety | Only direct children of `~/offload` with a valid marker, no symlinks, no running container. `~/offload` exists without `.cgate-root` → refuse to use it |
 | Anonymous volumes | Removed together with their containers on every path: end of the run, kill, SSH drop, app, watchdog, next run, 24 h cleanup |
 | Docker cleanup | Only containers, networks and images with the cgate label. Never `docker system prune` |
@@ -505,10 +508,11 @@ The second place is needed: a committed file only exists on branches that alread
 | `before` | Commands before every run, e.g. migrations |
 | `env` | Plain values. Secrets belong in env files |
 | `caches` | `{name: container path}`, absolute or relative to the worktree |
-| `services` | `{name: {image, env, cpus, memory, readyCommand}}`, reachable by name on a private network, fresh for every run |
+| `services` | `{name: {image, env, cpus, memory, readyCommand, command}}`, reachable by name on a private network, fresh for every run. `command`: array of strings, the arguments after the image, e.g. `["server", "/data"]` for `minio/minio`. It replaces the image's default command; the entrypoint stays. No shell, so no variables or globs. Docker reads no options after the image, so none can be added this way. Empty = absent |
 | `artifacts` | Paths to fetch after the run |
+| `envFiles` | `false` = don't copy env files that git ignores, and delete earlier copies (see above). Default `true` |
 
-No free-form Docker options, host mounts or published ports. Unknown fields are an error.
+No free-form Docker options, host mounts or published ports. Unknown fields are an error, so a config with `command` or `envFiles` needs a cgate that knows them (0.2.0 refuses it with 80).
 
 ### 12.6 Remote run
 
@@ -645,8 +649,8 @@ Success: the same commit gives the same result on both machines, and run times a
 | Hook | Every row of §12.4, no repeat within 30 min, chains, leading `cd`, latency with a slow project lookup |
 | Gate | Worker leases don't affect local slots, holds or ETAs; gate levels; reattach; reap stops the container |
 | Protocol | Old and new JSON in both directions |
-| Sync | File list, deletions, symlinks, odd file names, env modes; cleanup never touches unmarked directories |
-| Remote | Fake `ssh`/`rsync` in unit tests. Opt-in e2e against ubuntu1: exit codes, SSH drop, kill, walltime, watchdog with cgate killed, out of memory |
+| Sync | File list, deletions, symlinks, odd file names, env modes, `envFiles`; cleanup by age, count and disk space never touches unmarked directories or those in use |
+| Remote | Fake `ssh`/`rsync` in unit tests. Opt-in e2e against ubuntu1: exit codes, SSH drop, kill, walltime, watchdog with cgate killed, out of memory. It uses its own HOME directory on the worker, so its cleanup never sees real workspaces |
 
 | Milestone | Content |
 |---|---|
@@ -666,4 +670,4 @@ None open. Resolved by the user:
 | O9 | When to offer by default | One rule: Mac CPU above 50 % and worker CPU lower. Other rules available, off |
 | O10 | Limit per job on ubuntu1 | 6 CPUs and 4 GB RAM including services, one slot |
 | O12 | Availability limits | Worker CPU below 70 %; at least 1 GB free RAM for the pilot |
-| O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 3 per worker |
+| O11 | How long do workspaces with copied env files stay? | 7 days after last use, at most 5 per worker (3 until 0.2.0), fewer when disk space is low; not copied at all with `envFiles: false` |

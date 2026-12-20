@@ -255,10 +255,10 @@ public final class GateService: @unchecked Sendable {  // all mutable state guar
     }
 
     /// Once a day: old workspaces (with their env files) go even if nothing is offloaded any more.
-    private func cleanUpWorkers() {
+    func cleanUpWorkers() {
         guard let s = try? offload() else { return }
         for w in s.workers where w.problem == nil {
-            workerQueue.async { [runOnWorker] in _ = runOnWorker(w, RemoteScripts.cleanup(all: false)) }
+            workerQueue.async { [runOnWorker] in _ = runOnWorker(w, RemoteScripts.cleanup(all: false, minDisk: w.availability.diskGB)) }
         }
     }
 

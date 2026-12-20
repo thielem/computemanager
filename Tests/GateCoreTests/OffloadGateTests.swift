@@ -113,6 +113,19 @@ private func box(slots: Int = 1, level: GateLevel = .on, workerSlots: Int = 1) -
         #expect(s.leases.isEmpty && s.settings.workers.map(\.name) == ["w1"])
     }
 
+    /// The daily cleanup uses each worker's own disk rule.
+    @Test func cleanupGetsTheDiskRule() {
+        let calls = Recorder<RemoteScript>()
+        var w = Worker(name: "w1")
+        w.availability.diskGB.value = 20
+        let worker = w
+        let svc = GateService(settings: GateSettings(), level: .on, clock: { t0 }, isAlive: { _ in true }, pusher: .none,
+                              pollWindow: 0.1, autoTick: false, offload: { OffloadSettings(workers: [worker]) },
+                              runOnWorker: { _, s in calls.add(s); return true })
+        svc.cleanUpWorkers()
+        #expect(waitUntil { calls.all == [RemoteScripts.cleanup(all: false, minDisk: OffloadLimit(value: 20))] })
+    }
+
     @Test func lostJobsAreRemovedByTheApp() async {
         let calls = Recorder<RemoteScript>()
         let svc = GateService(settings: GateSettings(), level: .on, clock: { t0 }, isAlive: { _ in true }, pusher: .none,
