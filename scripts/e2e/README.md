@@ -8,7 +8,7 @@ the calling Claude session are not touched (parent `CLAUDE_*` vars are stripped;
 | Script | What |
 |---|---|
 | `cli.sh` | A: busy/ticket/wait/claim, hook fixtures, walltime (77), hard stop (78, pgid empty), soft stop, noMore (76), per-job kill, host down (fail open + fallback log). ~1.5 min; `E2E_SLOW=1` adds ticket expiry (+2 min) |
-| `offload.sh` | C, opt-in: `E2E_WORKER=<ssh host>`; `cgate run --on` against a real worker: sync, exit code, output after dropped connections, kill, Ctrl-C, walltime, out of memory, watchdog. ~4 min. Touches only `~/offload/cme2e-*` and cgate-labelled Docker objects there |
+| `offload.sh` | C, opt-in: `E2E_WORKER=<ssh host>`; `cgate run --on` against a real worker: sync, exit code, output after dropped connections, kill, Ctrl-C, walltime, out of memory, watchdog, drops while preparing and starting, a `postgres:16` service, volumes left behind. ~8 min. Touches only `~/offload/cme2e-*` and cgate-labelled Docker objects there |
 | `claude.sh` | B: real `claude -p` (sonnet, ≤6 turns) with `--plugin-dir` (temp copy of plugin/compute-gate whose hook calls the debug `cgate`), `--setting-sources project`: B1 hook deny → `cgate run` → lease with session id; B2 noMore → "Compute gate off"; B3 pending stop notice → first tool call denied. `E2E_ONLY="B1"` to pick |
 
 `E2E_SKIP_BUILD=1` skips the (locked) debug build. Logs (gatehost requests + status changes,
