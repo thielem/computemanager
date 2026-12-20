@@ -26,7 +26,7 @@ struct Project: Equatable {
         guard let d = Exec.capture(["/usr/bin/git", "-C", dir, "rev-parse", "--path-format=absolute",
                                     "--show-toplevel", "--git-common-dir"]) else { return nil }
         let lines = String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init)
-        guard lines.count == 2, lines.allSatisfy({ $0.hasPrefix("/") }) else { return nil }
+        guard lines.count == 2, lines.allSatisfy(ByteText.isAbsolute) else { return nil }
         return Project(worktree: lines[0], commonDir: lines[1])
     }
 
@@ -34,8 +34,8 @@ struct Project: Equatable {
     static func directory(command: [String], cwd: String, home: String = NSHomeDirectory()) -> String {
         guard command.count == 1, let dir = leadingCd(command[0]) else { return cwd }
         if dir == "~" { return home }
-        if dir.hasPrefix("~/") { return home + dir.dropFirst() }
-        return dir.hasPrefix("/") ? dir : cwd + "/" + dir
+        if let rest = ByteText.after("~/", in: dir) { return home + "/" + rest }
+        return ByteText.isAbsolute(dir) ? dir : cwd + "/" + dir
     }
 
     static func leadingCd(_ line: String) -> String? {

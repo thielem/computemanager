@@ -29,18 +29,20 @@ public struct RemoteShell: Sendable {
     public var ssh = "/usr/bin/ssh"
     public var rsync = "/usr/bin/rsync"
 
-    public init() {}
+    public init() {
+        #if DEBUG
+        // scripts/e2e/offload.sh: a wrapper that breaks connections at chosen points.
+        if let s = ProcessInfo.processInfo.environment["COMPUTEMANAGER_E2E_SSH"] { ssh = s }
+        #endif
+    }
 
     public init(ssh: String, rsync: String) {
         self.ssh = ssh
         self.rsync = rsync
     }
 
-    /// The one quoting function for remote shells: always single quotes. NUL can't be represented
-    /// in a shell word and is dropped.
-    public static func quote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "\0", with: "").replacingOccurrences(of: "'", with: #"'\''"#) + "'"
-    }
+    /// The one quoting function for remote shells: always single quotes.
+    public static func quote(_ s: String) -> String { ByteText.singleQuoted(s) }
 
     /// Never prompts, never forwards anything, ignores TTY/multiplexing/command settings of the
     /// user's SSH config (they would break the data stream).

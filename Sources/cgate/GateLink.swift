@@ -63,5 +63,5 @@ func shellQuote(_ s: String) -> String {
     let safe = CharacterSet(charactersIn:
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:=@%+,")
     if !s.isEmpty, s.unicodeScalars.allSatisfy(safe.contains) { return s }
-    return "'" + s.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+    return ByteText.singleQuoted(s)
 }

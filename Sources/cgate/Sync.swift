@@ -28,13 +28,13 @@ struct FileList: Equatable {
 
     static func select(normal: [String], ignored: [String], envPatterns: [String], kind: (String) -> Kind) -> FileList {
         var list = FileList()
-        var seen = Set<String>()
+        var seen = Set<Data>()  // bytes: composed and decomposed names are equal as Strings
         func isEnv(_ p: String) -> Bool {
             let name = (p as NSString).lastPathComponent
             return envPatterns.contains { fnmatch($0, name, 0) == 0 }
         }
         func add(_ p: String, env: Bool) {
-            guard seen.insert(p).inserted else { return }
+            guard seen.insert(Data(p.utf8)).inserted else { return }
             switch kind(p) {
             case .file:
                 list.files.append(p)
@@ -45,7 +45,7 @@ struct FileList: Equatable {
             }
         }
         for p in normal { add(p, env: isEnv(p)) }
-        for p in ignored where isEnv(p) && skippedDirectories.isDisjoint(with: p.split(separator: "/").map(String.init)) {
+        for p in ignored where isEnv(p) && skippedDirectories.isDisjoint(with: ByteText.components(p)) {
             add(p, env: true)
         }
         return list
@@ -67,7 +67,7 @@ struct FileList: Equatable {
 
     /// In the last manifest, not in this one.
     func removed(from old: [String]) -> [String] {
-        let now = Set(manifest)
-        return old.filter { !now.contains($0) }
+        let now = Set(manifest.map { Data($0.utf8) })
+        return old.filter { !now.contains(Data($0.utf8)) }
     }
 }

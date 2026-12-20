@@ -573,6 +573,8 @@ private extension AcquireResult {
         #expect(!CommandMatcher.isWrapped("cd x && ~/bin/cgate run -- make"))
         #expect(!CommandMatcher.isWrapped("cgate status; swift test"))
         #expect(!CommandMatcher.isWrapped("make cgate"))
+        #expect(CommandMatcher.redirect("echo 'a'\u{301}; x").utf8.elementsEqual(
+            "Compute gate: heavy command. Re-run as: cgate run --max <estimate> -- 'echo '\\''a'\\''\u{301}; x' with run_in_background: true".utf8))
         #expect(CommandMatcher.shellQuote("echo 'a b'") == #"'echo '\''a b'\'''"#)
         #expect(CommandMatcher.mentionsTicket("cgate wait --ticket t3", "t3"))
         #expect(CommandMatcher.mentionsTicket("cgate run --ticket=t3 -- make", "t3"))

@@ -109,7 +109,7 @@ enum CommandMatcher {
     }
 
     static func singleQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        ByteText.singleQuoted(s)
     }
 
     // MARK: Internals
