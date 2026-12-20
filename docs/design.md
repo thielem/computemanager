@@ -478,12 +478,15 @@ Interaction with slots and tickets:
 | Env files | Copied on the user's decision: workers are the user's own machines on the same LAN. Mode 0600. Never logged, never part of an image build. Deleted with the workspace |
 | Other ignored files | Not copied, e.g. service-account JSON keys. Add a pattern if a job needs them |
 | Deletions | `rsync --delete` has no effect with an explicit file list, so cgate deletes what is in the old manifest but not in the new one. Files created on the worker (`.venv`, `node_modules`) survive |
-| rsync version | macOS ships openrsync (compatible with 2.6.9). `--files-from` and `--from0` work against rsync 3.2 on the worker (verified) |
+| rsync version | macOS ships openrsync (compatible with 2.6.9). `--files-from` and `--from0` work against rsync 3.2 on the worker (verified). Both treat list entries starting with `#` or `;` as comments, so every entry gets a `./` prefix |
+| Incomplete transfers | The worker stores the file list first and checks its length; a list cut off on the way changes nothing |
+| Directories | Mount points and the working directory are created as the SSH user before the container exists; a symlink in such a path is refused |
 | `.git` | Not copied. In a linked worktree it is only a pointer to a Mac path |
 | Paths | `src/` is mounted at the same absolute path as on the Mac, so absolute paths into the worktree keep working |
 | One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks `active` and for a running container of that workspace |
 | Cleanup | Before each run and daily: remove workspaces unused for 7 days, and the oldest beyond 3 per worker. finara alone has about 60 worktrees, at roughly 0.4 GB of dependencies each |
 | Cleanup safety | Only direct children of `~/offload` with a valid marker, no symlinks, no running container. `~/offload` exists without `.cgate-root` → refuse to use it |
+| Anonymous volumes | Removed together with their containers on every path: end of the run, kill, SSH drop, app, watchdog, next run, 24 h cleanup |
 | Docker cleanup | Only containers, networks and images with the cgate label. Never `docker system prune` |
 
 Project config, first match wins:
@@ -496,7 +499,7 @@ The second place is needed: a committed file only exists on branches that alread
 | Field | Meaning |
 |---|---|
 | `offload` | `false` = local-only |
-| `image` or `dockerfile` | Path relative to the config file. The Dockerfile is built on the worker without a build context, so no project files or secrets get into layers |
+| `image` or `dockerfile` | `dockerfile` is relative to the folder of the config file it is in, for both places, and may not leave that folder (links are resolved). The Dockerfile is built on the worker without a build context, so no project files or secrets get into layers |
 | `setup` | `[{run, inputs[]}]`: runs in its own container when the image, the step, `env` or one of the input files changed, e.g. lockfiles |
 | `before` | Commands before every run, e.g. migrations |
 | `env` | Plain values. Secrets belong in env files |
@@ -519,6 +522,7 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | Topic | Rule |
 |---|---|
 | Container | `--cpus` 6 and 4 GB RAM by default (per worker), no extra swap, process limit 2048, all capabilities dropped, `no-new-privileges`, runs as the SSH user's uid, own network |
+| Time limit | The 77 message of a worker run names a higher `--max` as the remedy |
 | RAM limit | Covers the whole job: services get their declared `memory`, the rest goes to the job container |
 | CPU limit | Also covers the whole job, split the same way |
 | Niceness | Not applied on workers; the CPU limit does that job |
@@ -526,12 +530,13 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | Command | One argument = shell line via bash if the image has it, else `sh`; several = argv. The image's entrypoint is not used. The Mac's environment is not passed on |
 | Services | Same limits and restrictions, but with the capabilities official images need to switch from root to their own user (CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID) |
 | Remote scripts | Sent over stdin as one bash function: no values in the `ssh` command line, and a connection cut while sending runs nothing. Config `env` values are arguments of `docker` on the worker and visible to its users, so secrets belong in env files |
-| SSH drop | cgate reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace → exit 81 |
+| SSH drop | While preparing: exit 80, nothing ran; what is left is removed at once, or by the app if the worker stays away. While starting: cgate asks again until it knows. While running: it reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace + 90 s → a last try for 60 s, then exit 81 |
 | Soft stop | Notice only, as today |
-| Hard stop, kill, walltime, Ctrl-C | `docker stop -t 5`, retried while the worker is unreachable; exit codes 77 / 78 / 128+n as today |
+| Hard stop, kill, walltime, Ctrl-C | `docker stop -t 5`, retried while the worker is unreachable; exit codes 77 / 78 / 128+n as today. They are used only if the stop really ended the container (it leaves a mark on the worker); a job that ended by itself keeps its exit code. Stop not confirmed within about 3 min → exit 81 (Ctrl-C: 128+n). A second Ctrl-C leaves at once |
+| Lost runs | If cgate can't confirm that a run is gone from the worker, it releases the lease as `lost` and the app keeps removing it for about 20 min; the watchdog is the backstop |
 | cgate dies | App reaps the lease and stops the container over SSH |
-| Mac off, asleep or offline | The job continues to at most max + grace + 30 s, then the watchdog stops it. Leftovers are removed on the next contact |
-| Artifacts | Into `~/Library/Caches/ComputeManager/artifacts/<job>/`; cgate prints the path; deleted after 7 days |
+| Mac off, asleep or offline | The job continues to at most max + grace + 30 s, then the watchdog stops it. After waking up cgate still fetches the result. Leftovers are removed on the next contact |
+| Artifacts | Into `~/Library/Caches/ComputeManager/artifacts/<job>/`; cgate prints the path; deleted after 7 days. Parent directories are resolved on the worker after the container has ended; what lies outside the worktree is skipped, links too |
 
 ### 12.7 Data model and protocol
 
@@ -548,8 +553,9 @@ The app reads `offload.json` for every worker request, so edits apply at once. M
 
 | Protocol change | Old app + new cgate | New app + old cgate |
 |---|---|---|
-| `acquire`: optional `worker`, `workspace`, `phase` (reattach) | Field ignored, local slot granted. cgate sees no `worker` in the reply, releases and exits 80 ("app too old") | Never sent |
+| `acquire`: optional `worker`, `workspace`, `phase` (reattach) | Not sent: cgate asks `offloadStatus` first. An old app would take it as a local run and use up the session's slot or ticket | Never sent |
 | New kinds `workerGranted` (worker, grace) and `workerUnavailable` (reason, retry) | — | Only sent for requests with `worker` |
+| `release`: new reason `lost` | Not sent (see above) | Never sent |
 | `heartbeat`: optional `phase` (preparing / running) | Ignored | Missing = running |
 | `Lease`, `GateStatus`: optional worker fields | Missing = local | Ignored |
 | New ops `offloadStatus`, `setOffload` (M3) | `unknownOp` → "app too old" | Never sent |
@@ -607,7 +613,7 @@ An unavailable worker shows the failing rule, as above. An available one shows i
 |---|---|
 | SSH | User's existing config and key; `BatchMode`, strict host key check, no agent forwarding. The app stores no credentials |
 | Worker access | The SSH user is in the `docker` group, which equals root on the worker. Job containers get no socket and no host mounts outside `~/offload` |
-| Quoting | Commands and paths go to the remote shell through one tested quoting function; worker names and hosts are validated and can't start with `-` |
+| Quoting | Commands and paths go to the remote shell through one tested quoting function, which works on UTF-8 bytes like the path and mount checks: Swift sees `'` + U+0301 as one character, not as a quote. Worker names and hosts are validated and can't start with `-` |
 | Env files | Readable by the job and by root on the worker. Copies stay until cleanup, at most 7 days after the last use while the worker is reachable |
 | Network | Containers may reach the internet and LAN (dependency installs). No published ports |
 | Logs | Worker name, job id, phase, exit code. No env values or file contents, commands at most 60 characters |
