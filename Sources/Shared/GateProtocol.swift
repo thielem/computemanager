@@ -16,6 +16,7 @@ import Foundation
 // | `meeting`    | UI / debug  | —                      | `GateStatus` (gate → noMore; the APP also sets fans → auto via fand) |
 // | `killJob`    | UI / debug  | `KillJobRequest`       | `GateStatus` (hard stop for one job: notice + kill; reason userKill, exit 78; `soft: true` → notice only, lease stopRequested/userKill, process untouched; unknown job → invalidState) |
 // | `setSettings`| UI / debug  | `GateSettings`         | `GateStatus` (slots, default/cap max runtime, auto-wrap patterns) |
+// | `offloadStatus` | cgate offload | —                  | `OffloadStatus` (settings as read from offload.json, or the problem with it) |
 // | `setFan`     | cgate fan   | `FanMode` (string)     | — (handled by the APP, which forwards to fand; GateService alone answers notImplemented) |
 //
 // The app hosts GateCore in-process; the UI calls the same ops in-process through
@@ -52,11 +53,19 @@ public struct AcquireRequest: Codable, Sendable, Equatable {
     public var reattach: Reattach?
     /// Display label: git toplevel folder (+ branch if not main/master); nil → cwd basename.
     public var label: String?
+    /// `run --on`: worker name + workspace. An older app ignores both and answers as for a local
+    /// run (anything but `workerGranted` / `workerUnavailable` / `off`); cgate then gives the
+    /// slot or ticket back and exits 80.
+    public var worker: String?
+    public var workspace: String?
+    /// Reattach of a worker job: its current phase.
+    public var phase: LeasePhase?
 
     public init(sessionId: String, cwd: String, command: String, pid: Int32, pgid: Int32? = nil,
                 maxRuntimeSeconds: TimeInterval? = nil, ticket: String? = nil,
                 autoWrapped: Bool = false, messagingSocket: String? = nil,
-                reattach: Reattach? = nil, label: String? = nil) {
+                reattach: Reattach? = nil, label: String? = nil, worker: String? = nil,
+                workspace: String? = nil, phase: LeasePhase? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.command = CommandText.capped(command)
@@ -68,6 +77,9 @@ public struct AcquireRequest: Codable, Sendable, Equatable {
         self.messagingSocket = messagingSocket
         self.reattach = reattach
         self.label = label
+        self.worker = worker
+        self.workspace = workspace
+        self.phase = phase
     }
 }
 
@@ -104,6 +116,9 @@ public enum ReleaseReason: String, Codable, Sendable {
     /// cgate itself got a signal (e.g. Ctrl-C) and forwarded it. cgate exits
     /// `CgateExit.interrupted` (130).
     case interrupted
+    /// Worker jobs: cgate could not confirm that everything of the run is gone from the worker.
+    /// The app keeps trying to remove it.
+    case lost
 }
 
 public struct ReleaseRequest: Codable, Sendable, Equatable {
@@ -122,10 +137,13 @@ public struct JobHeartbeatRequest: Codable, Sendable, Equatable {
     public var jobId: UUID
     /// Child pgid once spawned (first heartbeat after spawn must include it).
     public var pgid: Int32?
+    /// Worker jobs only. The first `running` starts the walltime.
+    public var phase: LeasePhase?
 
-    public init(jobId: UUID, pgid: Int32? = nil) {
+    public init(jobId: UUID, pgid: Int32? = nil, phase: LeasePhase? = nil) {
         self.jobId = jobId
         self.pgid = pgid
+        self.phase = phase
     }
 }
 
@@ -195,6 +213,7 @@ public enum GateRequest: OpMessage {
     case setSettings(GateSettings)
     case cancelTicket(CancelTicketRequest)
     case setFan(FanMode)
+    case offloadStatus
 
     public static var version: Int { ProtocolVersion.gate }
 
@@ -212,6 +231,7 @@ public enum GateRequest: OpMessage {
         case .setSettings: "setSettings"
         case .cancelTicket: "cancelTicket"
         case .setFan: "setFan"
+        case .offloadStatus: "offloadStatus"
         }
     }
 
@@ -227,7 +247,7 @@ public enum GateRequest: OpMessage {
         case .hookCheck(let b): try c.encode(b, forKey: .body)
         case .waitTicket(let b): try c.encode(b, forKey: .body)
         case .setGate(let b): try c.encode(b, forKey: .body)
-        case .status, .meeting: break
+        case .status, .meeting, .offloadStatus: break
         }
     }
 
@@ -245,6 +265,7 @@ public enum GateRequest: OpMessage {
         case "setSettings": self = .setSettings(try c.body(GateSettings.self))
         case "cancelTicket": self = .cancelTicket(try c.body(CancelTicketRequest.self))
         case "setFan": self = .setFan(try c.body(FanMode.self))
+        case "offloadStatus": self = .offloadStatus
         default: throw WireError(.unknownOp, op)
         }
     }
@@ -265,8 +286,16 @@ public enum AcquireResult: Codable, Sendable, Equatable {
     case off(message: String)
     /// The claimed ticket is unknown or expired. cgate exits 79.
     case ticketExpired(ticket: String)
+    /// Worker lease granted (only for requests with `worker`). `graceSeconds` = walltime grace,
+    /// used for the time limit the worker enforces itself.
+    case workerGranted(jobId: UUID, maxRuntimeSeconds: TimeInterval, graceSeconds: TimeInterval, worker: Worker)
+    /// Only for requests with `worker`. `retry`: may change by itself (slot taken), so `--wait`
+    /// tries again; false for configuration problems.
+    case workerUnavailable(reason: String, retry: Bool)
 
-    private enum K: String, CodingKey { case jobId, maxRuntimeSeconds, niceness, message, ticket }
+    private enum K: String, CodingKey {
+        case jobId, maxRuntimeSeconds, niceness, message, ticket, graceSeconds, worker, reason, retry
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
@@ -278,6 +307,14 @@ public enum AcquireResult: Codable, Sendable, Equatable {
         case "busy": self = .busy(try TicketInfo(from: decoder))
         case "off": self = .off(message: try c.decode(String.self, forKey: .message))
         case "ticketExpired": self = .ticketExpired(ticket: try c.decode(String.self, forKey: .ticket))
+        case "workerGranted":
+            self = .workerGranted(jobId: try c.decode(UUID.self, forKey: .jobId),
+                                  maxRuntimeSeconds: try c.decode(TimeInterval.self, forKey: .maxRuntimeSeconds),
+                                  graceSeconds: try c.decode(TimeInterval.self, forKey: .graceSeconds),
+                                  worker: try c.decode(Worker.self, forKey: .worker))
+        case "workerUnavailable":
+            self = .workerUnavailable(reason: try c.decode(String.self, forKey: .reason),
+                                      retry: try c.decode(Bool.self, forKey: .retry))
         case let k: throw WireError(.badRequest, "unknown AcquireResult kind \(k)")
         }
     }
@@ -297,6 +334,16 @@ public enum AcquireResult: Codable, Sendable, Equatable {
         case .ticketExpired(let t):
             try c.encode(t, forKey: .ticket)
             try encoder.encodeKind("ticketExpired", Empty?.none)
+        case .workerGranted(let id, let max, let grace, let worker):
+            try c.encode(id, forKey: .jobId)
+            try c.encode(max, forKey: .maxRuntimeSeconds)
+            try c.encode(grace, forKey: .graceSeconds)
+            try c.encode(worker, forKey: .worker)
+            try encoder.encodeKind("workerGranted", Empty?.none)
+        case .workerUnavailable(let reason, let retry):
+            try c.encode(reason, forKey: .reason)
+            try c.encode(retry, forKey: .retry)
+            try encoder.encodeKind("workerUnavailable", Empty?.none)
         }
     }
 }
@@ -434,6 +481,7 @@ public enum GateReply: OpMessage {
     case setSettings(GateStatus)
     case cancelTicket
     case setFan
+    case offloadStatus(OffloadStatus)
 
     public static var version: Int { ProtocolVersion.gate }
 
@@ -451,12 +499,14 @@ public enum GateReply: OpMessage {
         case .setSettings: "setSettings"
         case .cancelTicket: "cancelTicket"
         case .setFan: "setFan"
+        case .offloadStatus: "offloadStatus"
         }
     }
 
     public func encodeBody(into c: inout KeyedEncodingContainer<EnvelopeKey>) throws {
         switch self {
         case .acquire(let b): try c.encode(b, forKey: .body)
+        case .offloadStatus(let b): try c.encode(b, forKey: .body)
         case .release, .cancelTicket, .setFan: break
         case .heartbeat(let b): try c.encode(b, forKey: .body)
         case .hookCheck(let b): try c.encode(b, forKey: .body)
@@ -480,6 +530,7 @@ public enum GateReply: OpMessage {
         case "setSettings": self = .setSettings(try c.body(GateStatus.self))
         case "cancelTicket": self = .cancelTicket
         case "setFan": self = .setFan
+        case "offloadStatus": self = .offloadStatus(try c.body(OffloadStatus.self))
         default: throw WireError(.unknownOp, op)
         }
     }

@@ -45,6 +45,20 @@ public enum Defaults {
         "make",
     ]
 
+    // MARK: Offload (docs/design.md §12)
+
+    /// Limit for everything before the command starts (sync, image, services, setup).
+    public static let offloadPrepareLimit: TimeInterval = 20 * 60
+    /// The worker's own time limit fires this long after max + grace, so the app's kill wins.
+    public static let offloadWatchdogMargin: TimeInterval = 30
+    /// `cgate run --on --wait`: pause between tries.
+    public static let offloadRetryInterval: TimeInterval = 5
+    /// Workspaces unused for this long are deleted, and the oldest beyond `offloadMaxWorkspaces`.
+    public static let offloadWorkspaceAge: TimeInterval = 7 * 86400
+    public static let offloadMaxWorkspaces = 3
+    /// Ignored files that are copied anyway (matched against the file name).
+    public static let offloadEnvPatterns = [".env*", "*.env"]
+
     // MARK: Fans
 
     /// App → fand heartbeat interval (FAN-5).

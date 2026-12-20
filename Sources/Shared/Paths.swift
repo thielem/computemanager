@@ -14,9 +14,25 @@ public enum Paths {
     /// fand socket. Owner root; access restricted by peer UID check (FAN-9).
     public static let defaultFandSocket = "/var/run/computemanager/fand.sock"
 
+    /// Env var overriding the app support directory (gate.json, offload.json, projects/).
+    public static let supportDirEnv = "COMPUTEMANAGER_SUPPORT_DIR"
+    /// Env var overriding the directory for fetched artifacts.
+    public static let artifactsDirEnv = "COMPUTEMANAGER_ARTIFACTS_DIR"
+
     /// Per-user app support directory.
     public static var appSupportDirectory: String {
-        home + "/Library/Application Support/ComputeManager"
+        ProcessInfo.processInfo.environment[supportDirEnv] ?? home + "/Library/Application Support/ComputeManager"
+    }
+
+    /// Workers and offload settings (docs/design.md §12.7).
+    public static var offloadFile: String { appSupportDirectory + "/offload.json" }
+
+    /// Per-repository offload configs and answers (`<project id>.json`, `<project id>.answer.json`).
+    public static var offloadProjectsDirectory: String { appSupportDirectory + "/projects" }
+
+    /// Artifacts fetched from workers, one directory per job.
+    public static var artifactsDirectory: String {
+        ProcessInfo.processInfo.environment[artifactsDirEnv] ?? home + "/Library/Caches/ComputeManager/artifacts"
     }
 
     /// Gate socket (mode 0600), served by the app (GateCore).

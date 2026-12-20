@@ -31,6 +31,15 @@ struct PendingAgent: Sendable, Equatable {
     var until: Date
 }
 
+/// The cgate process behind `run --on --wait`: it acquires again after a refusal or a failed
+/// preparation, but the hook saw its command only once.
+struct WorkerCaller: Sendable, Equatable {
+    var sessionId: String
+    var command: String
+    var agentId: String?
+    var until: Date
+}
+
 /// Messaging-socket push requested by the machine; performed by `GateService` outside its lock.
 /// `socket` nil → the service tries its session resolver.
 struct Push: Sendable, Equatable {
@@ -49,9 +58,14 @@ struct GateMachine: Sendable {
     static let attributionWindow: TimeInterval = 15
     /// A `cgate wait` counts as waiting this long after its poll ends (reconnect gap).
     static let waiterLinger: TimeInterval = 1
+    /// `run --on --wait` asks again every few seconds.
+    static let callerLinger: TimeInterval = 300
 
     var level: GateLevel
     var settings: GateSettings
+    /// Workers; refreshed by the service before every worker acquire.
+    var offload = OffloadSettings()
+    /// Local and worker leases. Slots, holds and ETAs only ever look at `localLeases`.
     var leases: [Lease] = []
     /// FIFO; `held` covers its first `held.count` entries.
     var tickets: [Ticket] = []
@@ -69,6 +83,8 @@ struct GateMachine: Sendable {
     /// Pushes produced since the last drain.
     var outbox: [Push] = []
     var pendingAgents: [PendingAgent] = []
+    /// By cgate pid.
+    var workerCallers: [Int32: WorkerCaller] = [:]
     var nextTicket = 1
 
     init(settings: GateSettings, level: GateLevel) {
@@ -78,16 +94,17 @@ struct GateMachine: Sendable {
 
     // MARK: Derived
 
+    var localLeases: [Lease] { leases.filter { $0.worker == nil } }
     var effectiveSlots: Int { level == .on ? settings.slots : 0 }
     /// Slots neither leased nor held (negative when over-committed, e.g. after reattach).
-    var freeSlots: Int { effectiveSlots - leases.count - held.count }
+    var freeSlots: Int { effectiveSlots - localLeases.count - held.count }
     /// Tickets waiting without a held slot.
     var queuedTickets: ArraySlice<Ticket> { tickets.dropFirst(held.count) }
 
     func hold(of id: String) -> HeldSlot? { held.first { $0.ticketId == id } }
 
     /// Raw lease deadlines, ascending (not clamped to now, so ETAs stay stable per tick).
-    private var deadlines: [Date] { leases.map(\.deadline).sorted() }
+    private var deadlines: [Date] { localLeases.map(\.deadline).sorted() }
 
     func nextSlotETA(_ now: Date) -> Date? {
         effectiveSlots == 0 ? nil : deadlines.first
@@ -122,7 +139,7 @@ struct GateMachine: Sendable {
 
     /// Walltime transitions + hold expiry/assignment. Called before every op and by the tick.
     mutating func advance(now: Date) {
-        for i in leases.indices where leases[i].state != .killing {
+        for i in leases.indices where leases[i].state != .killing && leases[i].phase != .preparing {
             let l = leases[i]
             guard now >= l.deadline else { continue }
             if l.stopReason != .walltime {
@@ -144,6 +161,7 @@ struct GateMachine: Sendable {
     mutating func promote(now: Date) {
         for h in held where now >= h.until { drop(ticket: h.ticketId) }
         pendingAgents.removeAll { now >= $0.until }
+        workerCallers = workerCallers.filter { now < $0.value.until }
         waitLinger = waitLinger.filter { $0.value > now }
         if effectiveSlots == 0 { held = [] }  // tickets keep their place
         while freeSlots > 0, let next = queuedTickets.first {
@@ -191,6 +209,7 @@ struct GateMachine: Sendable {
             return .granted(jobId: re.jobId, maxRuntimeSeconds: max)
         }
         guard !level.isOff else { return .off(message: CgateMessage.gateOff) }
+        if let name = r.worker { return acquireWorker(name, r, now: now) }
         guard effectiveSlots > 0 else { return .off(message: CgateMessage.noSlots) }
         var agent = claimAgent(r, now: now)
 
@@ -210,7 +229,48 @@ struct GateMachine: Sendable {
         return .busy(issueTicket(session: r.sessionId, agent: agent, cwd: r.cwd, now: now))
     }
 
+    /// `run --on`: a lease on a worker. No tickets: a full worker answers `workerUnavailable`.
+    private mutating func acquireWorker(_ name: String, _ r: AcquireRequest, now: Date) -> AcquireResult {
+        var agent: String?
+        if let c = workerCallers[r.pid], c.sessionId == r.sessionId, c.command == r.command {
+            agent = c.agentId
+        } else {
+            agent = claimAgent(r, now: now)
+        }
+        workerCallers[r.pid] = WorkerCaller(sessionId: r.sessionId, command: r.command, agentId: agent,
+                                            until: now.addingTimeInterval(Self.callerLinger))
+        guard offload.enabled else { return .workerUnavailable(reason: "offloading is switched off", retry: false) }
+        guard let w = offload.workers.first(where: { $0.name == name }) else {
+            let known = offload.workers.map(\.name).joined(separator: ", ")
+            return .workerUnavailable(reason: "not configured" + (known.isEmpty ? "" : " (known: \(known))"), retry: false)
+        }
+        if let p = w.problem { return .workerUnavailable(reason: p, retry: false) }
+        guard w.enabled, w.slots > 0 else { return .workerUnavailable(reason: "switched off", retry: false) }
+        guard let workspace = r.workspace, OffloadNames.isSafe(workspace) else {
+            return .workerUnavailable(reason: "invalid workspace", retry: false)
+        }
+        let there = leases.filter { $0.worker == name }
+        guard !there.contains(where: { $0.workspace == workspace }) else {
+            return .workerUnavailable(reason: "another job of this worktree is running there", retry: true)
+        }
+        guard there.count < w.slots else {
+            return .workerUnavailable(reason: "all \(w.slots) slots are taken", retry: true)
+        }
+        let max = effectiveMax(r.maxRuntimeSeconds)
+        var lease = makeLease(r, id: UUID(), start: now, max: max)
+        lease.phase = .preparing
+        lease.agentId = agent
+        leases.append(lease)
+        lastSeen[lease.jobId] = now
+        return .workerGranted(jobId: lease.jobId, maxRuntimeSeconds: max,
+                              graceSeconds: settings.walltimeGraceSeconds, worker: w)
+    }
+
     mutating func release(_ jobId: UUID, now: Date) {
+        if let l = leases.first(where: { $0.jobId == jobId }), l.worker != nil {  // it may ask again
+            workerCallers[l.pid] = WorkerCaller(sessionId: l.sessionId, command: l.command, agentId: l.agentId,
+                                                until: now.addingTimeInterval(Self.callerLinger))
+        }
         leases.removeAll { $0.jobId == jobId }
         lastSeen[jobId] = nil
         notices.removeAll { $0.jobId == jobId }
@@ -228,6 +288,10 @@ struct GateMachine: Sendable {
         guard let i = leases.firstIndex(where: { $0.jobId == r.jobId }) else { return .unknownJob }
         lastSeen[r.jobId] = now
         if let p = r.pgid { leases[i].pgid = p }
+        if r.phase == .running, leases[i].phase == .preparing {  // the walltime starts with the command
+            leases[i].phase = .running
+            leases[i].startedAt = now
+        }
         switch leases[i].state {
         case .killing: return .hardStop(reason: leases[i].stopReason ?? .userKill)
         case .stopRequested: return .softStop(reason: leases[i].stopReason ?? .userSoftStop)
@@ -424,7 +488,8 @@ struct GateMachine: Sendable {
     private func makeLease(_ r: AcquireRequest, id: UUID, start: Date, max: TimeInterval) -> Lease {
         Lease(jobId: id, sessionId: r.sessionId, cwd: r.cwd, command: r.command, pid: r.pid,
               pgid: r.pgid, startedAt: start, maxRuntimeSeconds: max, autoWrapped: r.autoWrapped,
-              messagingSocket: r.messagingSocket, label: r.label)
+              messagingSocket: r.messagingSocket, label: r.label, worker: r.worker,
+              workspace: r.workspace, phase: r.phase)
     }
 
     private func effectiveMax(_ requested: TimeInterval?) -> TimeInterval {

@@ -1,9 +1,10 @@
 // DEBUG/E2E only: headless GateService host for scripts/e2e (no GUI, no fand).
 //
-//   gatehost serve --socket <path> [--slots N] [--default-max <secs>] [--level on|noMore|…] [--push]
+//   gatehost serve --socket <path> [--slots N] [--default-max <secs>] [--grace <secs>] [--level on|noMore|…] [--push]
 //       Hosts GateService on <path>. Logs every request ("req <json>") and every status change
 //       ("status <json>") to stdout. Without --push, notices are NOT pushed to Claude Code
 //       messaging sockets (hook delivery only).
+//       Workers come from offload.json in COMPUTEMANAGER_SUPPORT_DIR.
 //   gatehost ctl --socket <path> status | setGate <level> [slots] | killJob <uuid> [soft] | meeting
 //       Sends one request, prints the reply body as JSON.
 #if DEBUG
@@ -45,11 +46,13 @@ case "serve":
     var settings = GateSettings()
     if let s = opt("--slots").flatMap(Int.init) { settings.slots = s }
     if let m = opt("--default-max").flatMap(TimeInterval.init) { settings.defaultMaxRuntimeSeconds = m }
+    if let g = opt("--grace").flatMap(TimeInterval.init) { settings.walltimeGraceSeconds = g }
     let level = opt("--level").flatMap(GateLevel.init(rawValue:)) ?? .on
     let push = flag("--push")
     let service = GateService(settings: settings, level: level, clock: { Date() },
                               isAlive: GateService.pidAlive, pusher: push ? .live : .none,
-                              pollWindow: Defaults.waitTicketPollWindow, autoTick: true)
+                              pollWindow: Defaults.waitTicketPollWindow, autoTick: true,
+                              offload: { try OffloadSettings.load(path: Paths.offloadFile) })
     service.onChange = { out("status " + json($0)) }
     let server = GateServer(path: socket) { req, _ in
         out("req " + json(Request(req)))
@@ -57,8 +60,10 @@ case "serve":
     }
     do { try server.start() } catch { die("gatehost: cannot serve \(socket): \(error)") }
     out("gatehost serving \(socket) pid \(getpid()) slots \(settings.slots) push \(push)")
-    signal(SIGTERM) { _ in exit(0) }
-    signal(SIGINT) { _ in exit(0) }
+    // Signals arrive on any thread; a closure in top-level code would be bound to the main actor.
+    let quit: @Sendable @convention(c) (Int32) -> Void = { _ in _exit(0) }
+    signal(SIGTERM, quit)
+    signal(SIGINT, quit)
     dispatchMain()
 
 case "ctl":

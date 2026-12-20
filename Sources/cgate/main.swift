@@ -26,10 +26,14 @@ case .hook:
         FileHandle.standardOutput.write(out + Data("\n".utf8))
     }
     exit(0)
+case .run(let opts) where opts.worker != nil:
+    exit(RemoteRunner.run(opts, on: opts.worker!, .live()))
 case .run(let opts):
     exit(Runner.run(opts, .live()))
 case .wait(let ticket):
     exit(Waiter.run(ticket: ticket, link: link, stderr: stderrLine))
+case .offload(let action):
+    exit(OffloadCommand(link: link, cwd: FileManager.default.currentDirectoryPath).run(action))
 case .status:
     guard case .status(let s)? = try? link.call(.status) else {
         fail("compute gate: app not running", 1)

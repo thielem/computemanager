@@ -121,6 +121,9 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
             .acquire(.busy(TicketInfo(id: "t1", position: 2, eta: nil))),
             .acquire(.off(message: CgateMessage.gateOff)),
             .acquire(.ticketExpired(ticket: "t1")),
+            .acquire(.workerGranted(jobId: UUID(), maxRuntimeSeconds: 60, graceSeconds: 30, worker: Worker(name: "w"))),
+            .acquire(.workerUnavailable(reason: "r", retry: true)),
+            .offloadStatus(OffloadStatus(settings: OffloadSettings(workers: [Worker(name: "w")]), problem: "p")),
             .release,
             .heartbeat(.continue), .heartbeat(.softStop(reason: .userSoftStop)),
             .heartbeat(.hardStop(reason: .walltime)), .heartbeat(.unknownJob),
@@ -136,6 +139,28 @@ private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
             #expect(try roundTrip(r) == r)
         }
         #expect(lease.project == "proj")
+    }
+
+    /// offload.json and old peers: everything but a worker's name is optional.
+    @Test func offloadDefaultsAndCompatibility() throws {
+        let s = try JSONDecoder().decode(OffloadSettings.self, from: Data(
+            #"{"workers":[{"name":"ubuntu1","availability":{"ramGB":{"on":true,"value":2}}}],"offerRules":[]}"#.utf8))
+        let w = s.workers[0]
+        #expect(s.enabled && w.sshHost == "ubuntu1" && w.slots == 1 && w.cpus == 6 && w.memoryGB == 4)
+        #expect(w.availability.ramGB.value == 2 && w.availability.diskGB.value == 8 && w.availability.cpuPercent.value == 70)
+        #expect(WorkerAvailability().ramGB == OffloadLimit(on: true, value: 1))
+        for bad in [Worker(name: "-x"), Worker(name: "a b"), Worker(name: "a", sshHost: "-oProxyCommand=x"),
+                    Worker(name: "a", sshHost: "u@-h"), Worker(name: "a", sshHost: "a@b@c"), Worker(name: "a", sshHost: ""),
+                    Worker(name: "a\n"), Worker(name: "a", cpus: 0), Worker(name: "a", memoryGB: .nan)] {
+            #expect(bad.problem != nil, "\(bad)")
+        }
+        #expect(Worker(name: "a", sshHost: "me@host.lan").problem == nil)
+        // A local acquire/lease/heartbeat looks to an older peer exactly as before.
+        let r = AcquireRequest(sessionId: "s", cwd: "/", command: "x", pid: 1)
+        let texts = [try JSONEncoder().encode(r), try JSONEncoder().encode(JobHeartbeatRequest(jobId: UUID()))]
+            .map { String(decoding: $0, as: UTF8.self) }
+        #expect(texts.allSatisfy { !$0.contains("worker") && !$0.contains("phase") })
+        #expect(try OffloadSettings.load(path: "/nonexistent/offload.json") == OffloadSettings())
     }
 
     @Test func fanMessagesRoundTrip() throws {
