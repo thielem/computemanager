@@ -222,6 +222,49 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
         #expect(h.stderr.all.contains { $0.contains("trying again") })
     }
 
+    /// The worker is away until the start is given up, and the command never got there.
+    @Test(arguments: [false, true]) func startNeverArrived(_ wait: Bool) async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(simple); try f.put("a", "a"); try f.cut("cut-before", "docker create "); f.touch("then-down")
+        var r = f.remote(out: Lines(), err: Lines())
+        // Short for the start; a second full deadline would be seen as a hang below.
+        r.lostMargin = -(60 + GateSettings().walltimeGraceSeconds + Defaults.offloadWatchdogMargin) + 1
+        r.finalLimit = 20
+        let (c, remote) = (runCtx(h, f), r)
+        async let code = offPool { RemoteRunner.run(on("echo x >> ran; cat ran; exit 5", wait: wait), on: "w1", c, remote) }
+        #expect(await eventually(20) { f.exists("down") })
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        f.remove("down")
+        #expect(await code == (wait ? 5 : 80))
+        #expect(h.stderr.all.contains { $0.contains("connection lost before the command started") })
+        #expect(FileManager.default.fileExists(atPath: f.src + "/ran") == wait)
+        #expect(await h.status().leases.isEmpty && f.containers.isEmpty && h.sentByApp.all.isEmpty)
+    }
+
+    /// `link/deep` is below a linked folder of the repository.
+    @Test func cacheBelowALinkedFolder() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(#"{"image":"img","caches":{"c":"link/deep"}}"#); try f.put("real/keep", "k")
+        let fm = FileManager.default
+        // A link to nothing must not stop the sync; `ignored` exists only on this side.
+        try fm.createSymbolicLink(atPath: f.repo + "/dangling", withDestinationPath: "nowhere")
+        try f.put(".gitignore", "ignored/\n"); try f.put("ignored/x", "x")
+        let (c, r) = (runCtx(h, f), f.remote(out: Lines(), err: Lines()))
+        func go(_ target: String) async throws -> Int32 {
+            try? fm.removeItem(atPath: f.repo + "/link")
+            try fm.createSymbolicLink(atPath: f.repo + "/link", withDestinationPath: target)
+            return await offPool { RemoteRunner.run(on("true"), on: "w1", c, r) }
+        }
+        #expect(try await go("real") == 0)
+        #expect(fm.fileExists(atPath: f.src + "/real/deep"))
+        try fm.createDirectory(atPath: f.dir + "/outside", withIntermediateDirectories: true)
+        #expect(try await go(f.dir + "/outside") == 80)
+        #expect(h.stderr.all.last?.contains("src/link is a link out of the workspace") == true && !f.exists("outside/deep"))
+        #expect(try await go("ignored") == 80)
+        #expect(h.stderr.all.last?.contains("doesn't exist on the worker") == true, "\(h.stderr.all.last ?? "")")
+        #expect(await h.status().leases.isEmpty)
+    }
+
     /// Started, but nobody knows; then the worker stays away and the user kills the job.
     @Test func unconfirmedStopIsNotReportedAsOne() async throws {
         let (f, h) = (try FakeWorker(), try offloadHarness())
@@ -326,7 +369,7 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
         // A link a job left there is refused, not followed.
         #expect(await offPool { RemoteRunner.run(on("rm -r empty; ln -s '\(f.dir)' empty"), on: "w1", ctx, r) } == 0)
         #expect(await offPool { RemoteRunner.run(on("true"), on: "w1", ctx, r) } == 80)
-        #expect(h.stderr.all.last?.contains("is a symlink") == true && !f.exists("x"))
+        #expect(h.stderr.all.last?.contains("empty is a link out of the workspace") == true && !f.exists("x"))
     }
 }
 
@@ -456,7 +499,8 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
 
     @Test func noStartAfterThePreparationExpired() throws {
         let f = try FakeWorker()
-        let (ws, job) = ("p-00000001", UUID())
+        let ws = "p-00000001"
+        var job = UUID()
         _ = f.sh(RemoteScripts.probe(keep: "", meminfo: f.dir + "/meminfo"))
         func start() -> (code: Int32, out: String) {
             f.sh(RemoteScripts.start(workspace: ws, job: job, limit: 60,
@@ -467,8 +511,57 @@ private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
         #expect(start().out == "error=the preparation expired\n" && f.containers.isEmpty)
         _ = f.sh(RemoteScripts.teardown(workspace: ws, job: job))
         #expect(start().code == 3 && f.containers.isEmpty)
+        job = UUID()  // a torn down id can't come back
         claim(60)
         #expect(start().out == "started=1\n" && start().out == "started=1\n")
+    }
+
+    /// A script goes on after its connection is lost, so a teardown can overtake it.
+    @Test(arguments: ["rm", "create"]) func teardownOvertakesAScript(_ held: String) async throws {
+        let f = try FakeWorker()
+        let (ws, job) = ("p-00000001", UUID())
+        _ = f.sh(RemoteScripts.probe(keep: "", meminfo: f.dir + "/meminfo"))
+        let claim = RemoteScripts.claim(workspace: ws, job: job, worktree: "/a", prepareLimit: 600)
+        let script: RemoteScript
+        if held == "rm" {  // claim, busy with what an earlier run left
+            try FileManager.default.createDirectory(atPath: f.dir + "/docker/left", withIntermediateDirectories: true)
+            try "cgate.workspace=\(ws)\n".write(toFile: f.dir + "/docker/left/labels", atomically: true, encoding: .utf8)
+            try "exited\n".write(toFile: f.dir + "/docker/left/status", atomically: true, encoding: .utf8)
+            script = claim
+        } else {
+            #expect(f.sh(claim).code == 0)
+            script = RemoteScripts.start(workspace: ws, job: job, limit: 600,
+                                         arguments: ["--name", "cgate-" + RemoteScripts.id(job), "--entrypoint", "true", "img"])
+        }
+        f.touch("hold-" + held)
+        async let late = offPool { f.sh(script) }
+        #expect(await eventually(20) { f.exists("holding") })
+        #expect(f.sh(RemoteScripts.teardown(workspace: ws, job: job)).code == 0)
+        f.remove("hold-" + held)
+        let code = await late.code
+        #expect(held == "rm" || code == 3)
+        #expect(f.containers.isEmpty && !FileManager.default.fileExists(atPath: "\(f.home)/offload/\(ws)/active"))
+        #expect(f.sh(RemoteScripts.claim(workspace: ws, job: UUID(), worktree: "/a", prepareLimit: 600)).out == "claimed=1\n")
+    }
+
+    /// The teardown came first; also the steps create nothing any more. Marks go after an hour.
+    @Test func tornDownRunsCreateNothing() throws {
+        let f = try FakeWorker()
+        let (ws, job) = ("p-00000001", UUID())
+        let mark = "\(f.home)/offload/.gone-" + RemoteScripts.id(job)
+        _ = f.sh(RemoteScripts.probe(keep: "", meminfo: f.dir + "/meminfo"))
+        #expect(f.sh(RemoteScripts.teardown(workspace: ws, job: job)).code == 0)  // before the workspace exists
+        let claim = RemoteScripts.claim(workspace: ws, job: job, worktree: "/a", prepareLimit: 600)
+        #expect(f.sh(claim).out == "error=the run was stopped\n")
+        #expect(!FileManager.default.fileExists(atPath: "\(f.home)/offload/\(ws)/active"))
+        #expect(f.sh(RemoteScripts.services(workspace: ws, job: job, directories: [],
+                                            [("db", ["--name", "svc", "img"], nil)])).code == 3)
+        #expect(f.sh(RemoteScripts.step(workspace: ws, job: job, stampName: nil, stamp: "", what: "x",
+                                        arguments: ["--name", "step", "--entrypoint", "true", "img"])).code == 3)
+        #expect(f.containers.isEmpty && !f.dockerLog.contains("run "))
+        #expect(f.sh(RemoteScripts.cleanup(all: false)).code == 0 && FileManager.default.fileExists(atPath: mark))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: mark)
+        #expect(f.sh(RemoteScripts.cleanup(all: false)).code == 0 && !FileManager.default.fileExists(atPath: mark))
     }
 
     @Test func stopMarksOnlyWhatItStopped() throws {

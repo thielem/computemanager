@@ -5,6 +5,7 @@ import Shared
 /// A worker on this Mac: `ssh` runs the real scripts with a temp HOME, `rsync` copies locally,
 /// `docker` is a small shell stand-in that runs the job natively in the synced src/.
 /// `dir/drop`: the next log connection breaks after the first line. `dir/down`: ssh fails.
+/// `dir/hold-rm`, `dir/hold-create`: that docker command waits until the file is gone.
 /// `cutBefore` / `cutAfter`: the connection breaks before / after the worker ran a script.
 /// `dir/rsync-drop`: the next rsync fails. `dir/rsync-hold`: pulls wait until it is gone.
 final class FakeWorker: Sendable {
@@ -29,7 +30,10 @@ final class FakeWorker: Sendable {
             for last; do :; done
             in='\(base)/stdin.'$$; cat > "$in"
             hit() { [ -e "$1" ] && grep -qaF -- "$(cat "$1")" "$in" && rm -f "$1"; }
-            if hit '\(base)/cut-before'; then rm -f "$in"; exit 255; fi
+            if hit '\(base)/cut-before'; then
+              [ ! -e '\(base)/then-down' ] || mv '\(base)/then-down' '\(base)/down'
+              rm -f "$in"; exit 255
+            fi
             /bin/bash -c "$last" < "$in"; rc=$?
             if hit '\(base)/cut-after'; then
               [ ! -e '\(base)/then-down' ] || mv '\(base)/then-down' '\(base)/down'
@@ -119,6 +123,7 @@ final class FakeWorker: Sendable {
     }
 
     static let docker = #"""
+        hold() { [ ! -e "$T/hold-$1" ] || { touch "$T/holding"; while [ -e "$T/hold-$1" ]; do sleep 0.02; done; }; }
         S=$T/docker; echo "$*" >> "$T/docker.log"
         stamp() { awk -v f="$2" '{printf "2026-01-01T00:00:%02d.%09dZ %s\n", NR, f, $0}' "$1"; }
         exec_job() {  # exec_job <state dir>
@@ -151,6 +156,7 @@ final class FakeWorker: Sendable {
             *) break;;
             esac; shift
           done
+          hold "$verb"
           shift; d=$S/$name; mkdir "$d" || exit 1
           printf %s "$labels" > "$d/labels"; printf %s "$src" > "$d/src"
           if [ $detach = 1 ]; then echo running > "$d/status"; echo "$name"; exit 0; fi
@@ -173,7 +179,7 @@ final class FakeWorker: Sendable {
           fi
           while [ "$(cat "$d/status")" = running ]; do sleep 0.05; done
           stamp "$d/o" 1; stamp "$d/e" 2 >&2;;
-        rm) shift; for c; do case "$c" in -*) ;; *) rm -rf "${S:?}/${c:?}";; esac; done;;
+        rm) hold rm; shift; for c; do case "$c" in -*) ;; *) rm -rf "${S:?}/${c:?}";; esac; done;;
         esac
         """#
 }

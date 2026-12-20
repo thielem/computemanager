@@ -3,7 +3,8 @@ import Foundation
 /// Everything that runs on a worker (docs/design.md §12.5, §12.6). Works with bash 3.2 and
 /// BSD tools too, so the tests run the real scripts locally against a fake `docker`.
 ///
-/// Layout: `~/offload/.cgate-root`, `~/offload/<workspace>/{.cgate-workspace,active,manifest,src,home,stamps}`,
+/// Layout: `~/offload/.cgate-root`, `~/offload/.gone-<job id>` (torn down; kept for an hour),
+/// `~/offload/<workspace>/{.cgate-workspace,active,manifest,src,home,stamps}`,
 /// `~/offload/.cache/<project>/<name>`.
 ///   .cgate-workspace   line 1 `cgate-workspace`, line 2 SHA-256 of the worktree path, line 3 the path;
 ///                      its mtime = last use
@@ -54,6 +55,7 @@ public enum RemoteScripts {
         cleanup_ws() {
           local keep=$1 max=$2 age=$3 d name n=0 m
           for d in "$root"/.trash.*; do purge "$d"; done
+          find "$root" -maxdepth 1 -type f -name '.gone-*' -mmin +60 -exec rm -f -- {} +
           for d in "$root"/*; do
             name=${d##*/}
             usable "$d" && [ "$name" != "$keep" ] && ! in_use "$name" || continue
@@ -68,14 +70,20 @@ public enum RemoteScripts {
           done < <(ls -t "$root"/*/.cgate-workspace 2>/dev/null)
           return 0
         }
-        # mkdirs <path below $HOME>: creates it without following links a job may have left.
+        # mkdirs <path below $HOME>: creates it. Follows links only inside src/ and home/.
         mkdirs() {
-          local cur=$HOME rest="$1/" part
+          local cur=$HOME rest="$1/" part real base
+          base=$(cd -P -- "$root/$ws" && pwd -P) || die "workspace missing"
           while [ -n "$rest" ]; do
             part=${rest%%/*}; rest=${rest#*/}
             [ -n "$part" ] || continue
             cur="$cur/$part"
-            [ ! -L "$cur" ] || die "$cur is a symlink; run cgate offload cleanup --all"
+            if [ -L "$cur" ]; then
+              real=$(cd -P -- "$cur" 2>/dev/null && pwd -P) ||
+                die "${cur#"$root/"} is a link to a folder that doesn't exist on the worker; no cache or working directory can be below it"
+              case "$real/" in "$base/src/"*|"$base/home/"*) cur=$real;;
+                *) die "${cur#"$root/"} is a link out of the workspace; no cache or working directory can be below it";; esac
+            fi
             [ -d "$cur" ] || mkdir -- "$cur" || die "can't create $cur"
           done
         }
@@ -86,8 +94,16 @@ public enum RemoteScripts {
           printf 'docker_disk_kb=%s\n' "$(df -Pk "$dr" 2>/dev/null | awk 'NR==2 {print $4}')"
         }
         set_active() { printf '%s %s\n' "$1" "$2" > "$root/$ws/active.new" && mv -f "$root/$ws/active.new" "$root/$ws/active"; }
+        # Ends a script whose run was torn down meanwhile: it goes on after its connection is lost.
+        # Call it after creating something; `remove_job` leaves the mark before it looks for things.
+        still_wanted() {
+          [ -e "$root/.gone-$job" ] || return 0
+          remove_job
+          die "the run was stopped"
+        }
         remove_job() {
           local ids nets id rest
+          ! root_ok || : > "$root/.gone-$job"
           ids=$(docker ps -aq --filter "label=cgate.job=$job") || return 1
           [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
           nets=$(docker network ls -q --filter "label=cgate.job=$job")
@@ -171,7 +187,7 @@ public enum RemoteScripts {
     public static func claim(workspace: String, job: UUID, worktree: String, prepareLimit: TimeInterval) -> RemoteScript {
         RemoteScript(#"""
             root_ok || die "~/offload exists but was not created by cgate"
-            local d="$root/$ws" t="$root/.trash.new.$job" line ids
+            local d="$root/$ws" t="$root/.trash.new.$job" line ids nets
             [ ! -L "$d" ] || die "the workspace is a symlink"
             if [ ! -e "$d" ]; then
               mkdir "$t" "$t/src" "$t/home" "$t/stamps" &&
@@ -185,12 +201,13 @@ public enum RemoteScripts {
               [ -d "$d/$line" ] && [ ! -L "$d/$line" ] || die "~/offload/$ws is damaged; run cgate offload cleanup --all"
             done
             if in_use "$ws"; then echo busy=1; return 0; fi
-            ids=$(docker ps -aq --filter "label=cgate.workspace=$ws") || die "Docker is not usable"
-            [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
-            ids=$(docker network ls -q --filter "label=cgate.workspace=$ws")
-            [ -z "$ids" ] || docker network rm $ids >/dev/null 2>&1
-            rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-*
             set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
+            rm -f -- "${root:?}/${ws:?}"/expired-* "${root:?}/${ws:?}"/stopped-*
+            ids=$(docker ps -aq --filter "label=cgate.workspace=$ws") || { remove_job; die "Docker is not usable"; }
+            nets=$(docker network ls -q --filter "label=cgate.workspace=$ws")
+            still_wanted  # after listing: what a later run creates is not in the lists
+            [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1
+            [ -z "$nets" ] || docker network rm $nets >/dev/null 2>&1
             touch "$d/.cgate-workspace"
             echo claimed=1
 
@@ -264,10 +281,10 @@ public enum RemoteScripts {
             local n
             """# + "\n"
         body += mkdirs(directories)
-        body += #"docker network create --label cgate=1 --label "cgate.job=$job" --label "cgate.workspace=$ws" "cgate-$job" >/dev/null || die "can't create the network""# + "\n"
+        body += #"docker network create --label cgate=1 --label "cgate.job=$job" --label "cgate.workspace=$ws" "cgate-$job" >/dev/null || die "can't create the network""# + "\nstill_wanted\n"
         for s in services {
             let container = "cgate-\(id(job))-svc-\(s.name)"
-            body += "docker run -d \(s.arguments.map(RemoteShell.quote).joined(separator: " ")) >/dev/null || die \"service \(s.name) failed to start\"\n"
+            body += "docker run -d \(s.arguments.map(RemoteShell.quote).joined(separator: " ")) >/dev/null || die \"service \(s.name) failed to start\"\nstill_wanted\n"
             guard let ready = s.ready else { continue }
             body += """
                 n=0
@@ -314,7 +331,7 @@ public enum RemoteScripts {
         """#
 
     /// One foreground step (setup with a stamp, before without). Output goes to stderr.
-    public static func step(workspace: String, stampName: String?, stamp: String, what: String,
+    public static func step(workspace: String, job: UUID, stampName: String?, stamp: String, what: String,
                             directories: [String] = [], arguments: [String]) -> RemoteScript {
         RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
@@ -324,11 +341,12 @@ public enum RemoteScripts {
               [ ! -f "$f" ] || [ "$(cat "$f")" != "$stamp" ] || { echo skipped=1; return 0; }
               rm -f -- "${root:?}/${ws:?}/stamps/${name:?}"
             fi
+            still_wanted
             docker run --rm \#(arguments.map(RemoteShell.quote).joined(separator: " ")) 1>&2 </dev/null
             code=$?
             [ "$code" -eq 0 ] || die "$what failed (exit $code)"
             [ -z "$name" ] || printf '%s' "$stamp" > "$f"
-            """#, ["ws": workspace, "name": stampName ?? "", "stamp": stamp, "what": what])
+            """#, ["ws": workspace, "job": id(job), "name": stampName ?? "", "stamp": stamp, "what": what])
     }
 
     private static func mkdirs(_ directories: [String]) -> String {
@@ -353,6 +371,7 @@ public enum RemoteScripts {
                 die "the preparation expired"
               }
               set_active "$job" "$(($(date +%s) + limit))" || die "can't write to the workspace"
+              still_wanted
               docker start "cgate-$job" >/dev/null || die "can't start the command"
             fi
             echo started=1

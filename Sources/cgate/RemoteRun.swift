@@ -268,7 +268,7 @@ struct RemoteRunner {
                 monitor.running()
                 ctx.stderr("cgate: running on \(worker.name) (prepared in \(DurationFormat.format(Date().timeIntervalSince(began))))")
             }
-            return .done(follow(started: started))
+            return follow(started: started)
         }
 
         /// Nothing ran. If the worker can't be cleaned up now, the app goes on trying: otherwise the
@@ -355,12 +355,12 @@ struct RemoteRunner {
                 let stamp = ContainerSpec.stamp(image: image, step: s, env: config.env) {
                     FileManager.default.contents(atPath: project.worktree + "/" + $0)
                 }
-                try call(RemoteScripts.step(workspace: project.workspace, stampName: "setup-\(i)", stamp: stamp,
+                try call(RemoteScripts.step(workspace: project.workspace, job: id, stampName: "setup-\(i)", stamp: stamp,
                                             what: "setup step \(i + 1)", directories: spec.directories,
                                             arguments: spec.stepArguments("setup-\(i)", s.run)), until: limit)
             }
             for (i, line) in config.before.enumerated() {
-                try call(RemoteScripts.step(workspace: project.workspace, stampName: nil, stamp: "",
+                try call(RemoteScripts.step(workspace: project.workspace, job: id, stampName: nil, stamp: "",
                                             what: "before step \(i + 1)", directories: spec.directories,
                                             arguments: spec.stepArguments("before-\(i)", line)), until: limit)
             }
@@ -411,7 +411,8 @@ struct RemoteRunner {
         private var lostLimit: TimeInterval { max + grace + Defaults.offloadWatchdogMargin + remote.lostMargin }
 
         /// true = the command runs. If the connection drops here it may or may not have started, so
-        /// this asks again as long as `follow` would. false = not known when a stop was requested.
+        /// this asks again as long as `follow` would. false = still not known then, or when a stop was
+        /// requested.
         private func start(_ spec: ContainerSpec) throws -> Bool {
             let script = RemoteScripts.start(workspace: project.workspace, job: id,
                                              limit: max + grace + Defaults.offloadWatchdogMargin,
@@ -438,15 +439,23 @@ struct RemoteRunner {
 
         // MARK: Follow
 
-        private func follow(started: Bool) -> Int32 {
+        private func follow(started: Bool) -> Attempt {
             var started = started
-            let deadline = Date().addingTimeInterval(lostLimit)
+            // After a start that stayed unconfirmed until its own deadline only a short look is left;
+            // the full time counts again if the command turns out to run.
+            let unconfirmed = !started && monitor.cause == nil
+            var deadline = Date().addingTimeInterval(unconfirmed ? remote.finalLimit : lostLimit)
             let stopper = Stopper(monitor: monitor, remote: remote, worker: worker, workspace: project.workspace, job: id)
             defer { stopper.finish() }
             var (out, err) = (LogStream(), LogStream())
 
             /// Read the log until it ends, then look at the container. nil = no result yet.
-            func round(_ over: () -> Bool) -> Int32? {
+            func found() {
+                if unconfirmed, !started { deadline = Date().addingTimeInterval(lostLimit) }
+                started = true
+            }
+
+            func round(_ over: () -> Bool) -> Attempt? {
                 var complete = false
                 if started {
                     let r = Exec.run([remote.shell.ssh] + remote.shell.sshArguments(worker),
@@ -462,15 +471,17 @@ struct RemoteRunner {
                                         until: Date().addingTimeInterval(30), stoppable: false) else { return nil }
                 switch s["state"] {
                 case "exited"?, "dead"?:
-                    if complete { return finish(s) }
-                    started = true
+                    if complete { return .done(finish(s)) }
+                    found()
                 case "missing"? where started:  // removed by the app, or by someone on the worker
-                    return lost()
-                case "missing"?, "created"?:  // never started; removing the rest also stops a late start
-                    guard let c = monitor.cause, teardown(tries: 1) else { return nil }
-                    return stopped(c, clean: true)
+                    return .done(lost())
+                case "missing"?, "created"?:  // never started; the teardown also stops a late start
+                    guard teardown(tries: 1) else { return nil }
+                    if let c = monitor.cause { return .done(stopped(c, clean: true)) }
+                    monitor.release(exitCode: nil, reason: .spawnFailed)
+                    return .again("connection lost before the command started")
                 case nil: break
-                default: started = true
+                default: found()
                 }
                 return nil
             }
@@ -484,7 +495,7 @@ struct RemoteRunner {
                 wait(pause, unless: over)
             }
             // The Mac may have slept through the deadline: the result can still be there.
-            let limit = Date().addingTimeInterval(remote.finalLimit)
+            let limit = Date().addingTimeInterval(unconfirmed && !started ? 0 : remote.finalLimit)
             func reallyOver() -> Bool { Date() >= limit || monitor.impatient }
             while !reallyOver() {
                 if let code = round(reallyOver) { return code }
@@ -492,9 +503,9 @@ struct RemoteRunner {
             }
             if let c = monitor.cause {
                 ctx.stderr("cgate: could not confirm the stop; the app keeps trying, and \(worker.name) ends the job at its time limit")
-                if case .signal = c { return stopped(c, clean: false) }
+                if case .signal = c { return .done(stopped(c, clean: false)) }
             }
-            return lost()
+            return .done(lost())
         }
 
         private func lost() -> Int32 {
