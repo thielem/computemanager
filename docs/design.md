@@ -330,7 +330,7 @@ None open. Offload decisions: §12.12.
 | O6 | Fan writes don't work on macOS 27 | Fan control is a must; if writes fail on macOS 27 we dig deeper. No read-only fallback |
 | O7 | Plugin name | `compute-gate` |
 
-## 12. Offload to workers (draft, not implemented)
+## 12. Offload to workers (M1 built, M2 and M3 planned)
 
 Heavy runs can go to another machine when the Mac is busy. The gate notices, the agent decides, `cgate` does the transport.
 
@@ -464,20 +464,24 @@ Interaction with slots and tickets:
   <project>-<hash>/               hash = first 8 hex of SHA-256(worktree path)
     .cgate-workspace              marker: worktree path, created, last used
     manifest                      file list of the last sync
+    active                        job id and deadline while a run prepares or runs
     src/                          the synced worktree
-  .cache/<project>/<name>/        caches shared by the project's worktrees
+    home/                         HOME of the containers (/home/cgate)
+    stamps/                       setup steps already done
+  .cache/<project id>/<name>/        caches shared by the project's worktrees
 ```
 
 | Topic | Rule |
 |---|---|
 | What is copied | Tracked files + untracked non-ignored files + ignored env files (`.env*`, `*.env`; patterns editable), except inside `node_modules` and `.venv` |
+| Linked env files | An env file that is a symlink to a file is copied as a file |
 | Env files | Copied on the user's decision: workers are the user's own machines on the same LAN. Mode 0600. Never logged, never part of an image build. Deleted with the workspace |
 | Other ignored files | Not copied, e.g. service-account JSON keys. Add a pattern if a job needs them |
 | Deletions | `rsync --delete` has no effect with an explicit file list, so cgate deletes what is in the old manifest but not in the new one. Files created on the worker (`.venv`, `node_modules`) survive |
-| rsync version | macOS ships openrsync (compatible with 2.6.9): only options it supports, verified in M1 |
+| rsync version | macOS ships openrsync (compatible with 2.6.9). `--files-from` and `--from0` work against rsync 3.2 on the worker (verified) |
 | `.git` | Not copied. In a linked worktree it is only a pointer to a Mac path |
 | Paths | `src/` is mounted at the same absolute path as on the Mac, so absolute paths into the worktree keep working |
-| One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks for a running container of that workspace |
+| One run per worktree | The app refuses a second lease for the same workspace (80); before syncing, cgate also checks `active` and for a running container of that workspace |
 | Cleanup | Before each run and daily: remove workspaces unused for 7 days, and the oldest beyond 3 per worker. finara alone has about 60 worktrees, at roughly 0.4 GB of dependencies each |
 | Cleanup safety | Only direct children of `~/offload` with a valid marker, no symlinks, no running container. `~/offload` exists without `.cgate-root` → refuse to use it |
 | Docker cleanup | Only containers, networks and images with the cgate label. Never `docker system prune` |
@@ -492,11 +496,11 @@ The second place is needed: a committed file only exists on branches that alread
 | Field | Meaning |
 |---|---|
 | `offload` | `false` = local-only |
-| `image` or `dockerfile` | Dockerfile is built on the worker without a build context, so no project files or secrets get into layers |
-| `setup` | `[{run, inputs[]}]`: runs in the container when one of the input files changed, e.g. lockfiles |
+| `image` or `dockerfile` | Path relative to the config file. The Dockerfile is built on the worker without a build context, so no project files or secrets get into layers |
+| `setup` | `[{run, inputs[]}]`: runs in its own container when the image, the step, `env` or one of the input files changed, e.g. lockfiles |
 | `before` | Commands before every run, e.g. migrations |
 | `env` | Plain values. Secrets belong in env files |
-| `caches` | `{name: container path}` |
+| `caches` | `{name: container path}`, absolute or relative to the worktree |
 | `services` | `{name: {image, env, cpus, memory, readyCommand}}`, reachable by name on a private network, fresh for every run |
 | `artifacts` | Paths to fetch after the run |
 
@@ -508,7 +512,7 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 |---|---|
 | 1 Acquire | `acquire` with `worker` → rules and slot checked → worker lease |
 | 2 Prepare | Check the worker, sync, build the image if needed, start services, run `setup` and `before`. Own limit of 20 min; the job's `--max` starts with step 3 |
-| 3 Start | Detached container, name and label carry the job id, no restart policy. A detached watchdog on the worker stops it at max + grace |
+| 3 Start | Detached container, name and label carry the job id, no restart policy. The watchdog, a detached process started before the first container, stops it at max + grace + 30 s, so the app's own stop comes first |
 | 4 Follow | `docker logs -f` over SSH, stdout and stderr kept separate. Heartbeats to the app as today |
 | 5 Finish | Exit code from `docker inspect`; fetch artifacts; remove container, services and network; `release` |
 
@@ -519,17 +523,19 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | CPU limit | Also covers the whole job, split the same way |
 | Niceness | Not applied on workers; the CPU limit does that job |
 | Out of memory | Reported as such, with the container's exit code (137) |
-| Command | One argument = shell line via `sh -c`, several = argv, as for local runs. The Mac's environment is not passed on |
+| Command | One argument = shell line via bash if the image has it, else `sh`; several = argv. The image's entrypoint is not used. The Mac's environment is not passed on |
+| Services | Same limits and restrictions, but with the capabilities official images need to switch from root to their own user (CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID) |
+| Remote scripts | Sent over stdin as one bash function: no values in the `ssh` command line, and a connection cut while sending runs nothing. Config `env` values are arguments of `docker` on the worker and visible to its users, so secrets belong in env files |
 | SSH drop | cgate reconnects and continues the log after the last timestamp it saw. Not reachable until max + grace → exit 81 |
 | Soft stop | Notice only, as today |
 | Hard stop, kill, walltime, Ctrl-C | `docker stop -t 5`, retried while the worker is unreachable; exit codes 77 / 78 / 128+n as today |
 | cgate dies | App reaps the lease and stops the container over SSH |
-| Mac off, asleep or offline | The job continues to at most max + grace, then the watchdog stops it. Leftovers are removed on the next contact |
+| Mac off, asleep or offline | The job continues to at most max + grace + 30 s, then the watchdog stops it. Leftovers are removed on the next contact |
 | Artifacts | Into `~/Library/Caches/ComputeManager/artifacts/<job>/`; cgate prints the path; deleted after 7 days |
 
 ### 12.7 Data model and protocol
 
-`offload.json` next to `gate.json`, because an older `cgate` writes back the whole `GateSettings` and would drop fields it doesn't know.
+The app reads `offload.json` for every worker request, so edits apply at once. M1 uses `enabled`, `workers` and `envPatterns`; unknown fields are ignored. It lies next to `gate.json`, because an older `cgate` writes back the whole `GateSettings` and would drop fields it doesn't know.
 
 | Record | Fields |
 |---|---|
@@ -537,21 +543,30 @@ No free-form Docker options, host mounts or published ports. Unknown fields are 
 | OfferRule | id, name, on, conditions[] (AND) |
 | Condition | kind: `macCpuAbove` {percent}, `workerCpuLower` {points}, `noFreeSlot`. Unknown kind → the rule never matches and is kept on save |
 | Worker | id, name, sshHost, enabled, slots, cpus, memoryGB, availability {cpu, ram, disk: each {on, value}} |
-| ProjectAnswer | project id, never or askAgainAt, reason |
+| ProjectAnswer | never, reason (askAgainAt from M2). Own file `projects/<id>.answer.json`, written by `cgate offload never` |
 | In memory | metrics per worker, recent offers |
 
 | Protocol change | Old app + new cgate | New app + old cgate |
 |---|---|---|
-| `acquire`: optional `worker`, `workspace` | Field ignored, local slot granted. cgate sees no `worker` in the reply, releases and exits 80 ("app too old") | Never sent |
-| `granted`: optional `worker`; new kind `workerUnavailable` | — | Only sent for requests with `worker` |
+| `acquire`: optional `worker`, `workspace`, `phase` (reattach) | Field ignored, local slot granted. cgate sees no `worker` in the reply, releases and exits 80 ("app too old") | Never sent |
+| New kinds `workerGranted` (worker, grace) and `workerUnavailable` (reason, retry) | — | Only sent for requests with `worker` |
 | `heartbeat`: optional `phase` (preparing / running) | Ignored | Missing = running |
 | `Lease`, `GateStatus`: optional worker fields | Missing = local | Ignored |
-| New ops `offloadStatus`, `setOffload`, `offloadAnswer` | `unknownOp` → "app too old" | Never sent |
+| New ops `offloadStatus`, `setOffload` (M3) | `unknownOp` → "app too old" | Never sent |
 | Offer | — | Reuses `deny`, so no new hook kind is needed |
 
 GateCore changes: every use of `leases` for slots, holds and ETAs counts local leases only; `startedAt` moves once, when `phase` changes to running.
 
 CLI: `cgate run [--on <worker> | --local] …`, `cgate offload status | init | never [<reason>] | reset | cleanup`.
+
+Known limits of M1:
+
+| Limit | Effect |
+|---|---|
+| The CPU rule needs metrics (M2) | `--on` checks RAM and disk only |
+| 0 local slots with the gate on | Workers still take jobs; only the gate levels block them |
+| cgate and the app both die, and the job ends early | Its workspace counts as in use for about 5 more minutes |
+| A folder with files made by a job is replaced by a file of the same name in the worktree | Sync fails (80); `cgate offload cleanup --all` helps |
 
 ### 12.8 Settings UI
 
