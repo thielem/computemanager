@@ -27,11 +27,12 @@ final class Harness {
     let server: GateServer
     let stderr = Lines()
 
-    init(slots: Int = 1, level: GateLevel = .on, niceness: Int? = nil) throws {
+    init(slots: Int = 1, level: GateLevel = .on, niceness: Int? = nil,
+         offload: OffloadSettings = OffloadSettings()) throws {
         let clock = clock
         svc = GateService(settings: GateSettings(slots: slots, niceness: niceness), level: level, clock: { clock.now },
                           isAlive: { _ in true }, pusher: .none, pollWindow: 0.3, pollStep: 0.02,
-                          autoTick: false)
+                          autoTick: false, offload: { offload }, runOnWorker: { _, _ in true })
         server = svc.makeServer(path: path)
         try server.start()
     }
@@ -88,8 +89,12 @@ func eventually(_ timeout: TimeInterval = 5, _ cond: () async -> Bool) async -> 
             async let code = offPool { Runner.run(opts(["sleep 1"]), ctx) }
             #expect(await eventually { await h.status().leases.first?.pgid != nil })
             let pgid = try #require(await h.status().leases.first?.pgid)
-            errno = 0
-            #expect(getpriority(PRIO_PROCESS, id_t(pgid)) == expected && errno == 0, "\(String(describing: setting))")
+            // The pid is reported before `nice` has changed the priority.
+            let niced = await eventually {
+                errno = 0
+                return getpriority(PRIO_PROCESS, id_t(pgid)) == expected && errno == 0
+            }
+            #expect(niced, "\(String(describing: setting))")
             #expect(await code == 0)
         }
     }

@@ -1,0 +1,401 @@
+import Foundation
+import Testing
+@testable import cgate
+@testable import GateCore
+import Shared
+
+private let simple = #"{"image":"img"}"#
+
+private func lines(_ l: Lines) -> String { l.all.joined() }
+
+private func offloadHarness(_ w: Worker = Worker(name: "w1"), level: GateLevel = .on) throws -> Harness {
+    try Harness(slots: 1, level: level, offload: OffloadSettings(workers: [w]))
+}
+
+private func on(_ cmd: String..., wait: Bool = false) -> RunOptions {
+    RunOptions(maxRuntime: 60, session: "s", ticket: nil, command: cmd, wait: wait, worker: "w1")
+}
+
+private func runCtx(_ h: Harness, _ f: FakeWorker) -> RunContext {
+    var c = h.ctx()
+    c.cwd = f.repo
+    return c
+}
+
+@Suite(.serialized) struct RemoteRunTests {
+    @Test func runsInTheSyncedWorktreeAndCleansUp() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        // A missing artifact is covered by scripts/e2e/offload.sh: openrsync as the sender gives up there.
+        try f.config(#"{"image":"img","artifacts":["out"]}"#)
+        try f.put("a.txt", "A"); try f.put("sub/b 'q'.txt", "B"); try f.put(".gitignore", ".env*\n*.key\n")
+        try f.put(".env.local", "SECRET=1"); try f.put("sa.key", "no")
+        // Linked worktrees often link their env file to the main checkout: the content is copied.
+        try "LINKED=1".write(toFile: f.dir + "/shared", atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: f.repo + "/.env", withDestinationPath: f.dir + "/shared")
+        let (out, err) = (Lines(), Lines())
+        let (c, r) = (runCtx(h, f), f.remote(out: out, err: err))
+        let code = await offPool {
+            RemoteRunner.run(on("cat a.txt sub/*; ls; mkdir -p out; echo art > out/x; echo oops >&2; exit 7"), on: "w1", c, r)
+        }
+        #expect(code == 7)
+        #expect(lines(out).hasPrefix("AB") && lines(out).contains("a.txt") && !lines(out).contains("sa.key"))
+        #expect(!lines(out).contains("oops") && lines(err).contains("oops\n"))
+        for (name, text) in [(".env.local", "SECRET=1"), (".env", "LINKED=1")] {
+            let a = try FileManager.default.attributesOfItem(atPath: f.src + "/" + name)
+            #expect(a[.posixPermissions] as? Int == 0o600 && a[.type] as? FileAttributeType == .typeRegular)
+            #expect(try String(contentsOfFile: f.src + "/" + name, encoding: .utf8) == text)
+        }
+        #expect(await h.status().leases.isEmpty)
+        #expect(f.containers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: "\(f.home)/offload/\(f.project.workspace)/active"))
+        let jobs = try FileManager.default.contentsOfDirectory(atPath: f.dir + "/artifacts")
+        #expect(try String(contentsOfFile: "\(f.dir)/artifacts/\(jobs[0])/out/x", encoding: .utf8) == "art\n")
+        #expect(!FileManager.default.fileExists(atPath: f.repo + "/out"))
+        #expect(!h.stderr.all.joined().contains("SECRET") && !f.dockerLog.contains("SECRET"))
+
+        // Next run: a file deleted here disappears there, files made there stay.
+        try FileManager.default.removeItem(atPath: f.repo + "/sub/b 'q'.txt")
+        let (out2, err2) = (Lines(), Lines())
+        let r2 = f.remote(out: out2, err: err2)
+        #expect(await offPool { RemoteRunner.run(on("ls; cat out/x"), on: "w1", c, r2) } == 0)
+        #expect(!lines(out2).contains("sub") && lines(out2).contains("art"))
+    }
+
+    @Test func reconnectsWithoutLosingOrRepeatingOutput() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(simple); try f.put("a", "a"); f.touch("drop")
+        let (out, err) = (Lines(), Lines())
+        let (c, r) = (runCtx(h, f), f.remote(out: out, err: err))
+        #expect(await offPool { RemoteRunner.run(on("echo one; echo two; echo three; echo e >&2"), on: "w1", c, r) } == 0)
+        #expect(lines(out) == "one\ntwo\nthree\n")
+        #expect(lines(err).hasSuffix("e\n"))
+    }
+
+    @Test func hardStopStopsTheContainer() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(simple); try f.put("a", "a")
+        let (c, r) = (runCtx(h, f), f.remote(out: Lines(), err: Lines()))
+        async let code = offPool { RemoteRunner.run(on("sleep 60"), on: "w1", c, r) }
+        #expect(await eventually(20) { await h.status().leases.first?.phase == .running })
+        let s = await h.status()
+        #expect(s.localLeases.isEmpty && s.leases[0].worker == "w1")
+        _ = await h.svc.handle(.setGate(SetGateRequest(level: .hardStop)))
+        #expect(await code == 78)
+        #expect(f.containers.isEmpty)
+        #expect(h.stderr.all.contains(CgateMessage.stoppedByUser))
+    }
+
+    @Test func setupRunsOnlyWhenItsInputsChange() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(#"{"image":"img","setup":[{"run":"echo x >> ran","inputs":["lock"]}],"before":["echo b >> before"]}"#)
+        try f.put("lock", "1")
+        let c = runCtx(h, f)
+        func go() async -> String {
+            let out = Lines(), r = f.remote(out: out, err: Lines())
+            #expect(await offPool { RemoteRunner.run(on("cat ran before"), on: "w1", c, r) } == 0)
+            return lines(out)
+        }
+        #expect(await go() == "x\nb\n")
+        #expect(await go() == "x\nb\nb\n")
+        try f.put("lock", "2")
+        #expect(await go() == "x\nx\nb\nb\nb\n")
+    }
+
+    @Test func nothingRunsIfPreparingFails() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.put("a", "a")
+        let c = runCtx(h, f)
+        func go(_ config: String?, _ wanted: String) async throws {
+            if let config { try f.config(config) }
+            let r = f.remote(out: Lines(), err: Lines())
+            let o = on("touch \(f.dir)/ran")
+            #expect(await offPool { RemoteRunner.run(o, on: "w1", c, r) } == 80)
+            #expect(h.stderr.all.last?.contains(wanted) == true, "\(h.stderr.all)")
+            #expect(await h.status().leases.isEmpty && f.containers.isEmpty)
+        }
+        try await go(nil, "cgate offload init")
+        try await go(#"{"image":"img","setup":[{"run":"exit 4"}]}"#, "setup step 1 failed (exit 4)")
+        try await go(#"{"offload":false}"#, "local-only")
+        try await go(#"{"image":"img","servics":{}}"#, "unknown field 'servics'")
+        try "MemAvailable: 500000 kB\n".write(toFile: f.dir + "/meminfo", atomically: true, encoding: .utf8)
+        try await go(simple, "0.5 GB RAM free, needs 1 GB")
+        f.touch("down")
+        try await go(simple, "not reachable")
+        #expect(!FileManager.default.fileExists(atPath: f.dir + "/ran"))
+    }
+
+    @Test func waitTriesAgain() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness())
+        try f.config(simple); try f.put("a", "a"); f.touch("down")
+        let (c, r) = (runCtx(h, f), f.remote(out: Lines(), err: Lines()))
+        async let code = offPool { RemoteRunner.run(on("exit 5", wait: true), on: "w1", c, r) }
+        #expect(await eventually { h.stderr.all.contains { $0.contains("not reachable over SSH; waiting") } })
+        try FileManager.default.removeItem(atPath: f.dir + "/down")
+        #expect(await code == 5)
+    }
+
+    @Test func gateOffAndNoApp() async throws {
+        let (f, h) = (try FakeWorker(), try offloadHarness(level: .noMore))
+        try f.config(simple); try f.put("a", "a")
+        let (c, r) = (runCtx(h, f), f.remote(out: Lines(), err: Lines()))
+        #expect(await offPool { RemoteRunner.run(on("true"), on: "w1", c, r) } == 76)
+        var down = c
+        down.link = GateLink(path: "/tmp/cm-test-none.sock")
+        let d = down
+        #expect(await offPool { RemoteRunner.run(on("true"), on: "w1", d, r) } == 80)
+        #expect(h.stderr.all.last?.contains(CgateMessage.appNotRunning) == true)
+        #expect(f.dockerLog.isEmpty)
+    }
+
+    /// An app without offloading ignores `worker` and grants a local slot: give it back.
+    @Test func oldAppSlotIsReturned() async throws {
+        let f = try FakeWorker()
+        try f.config(simple); try f.put("a", "a")
+        let path = "/tmp/cm-test-\(getpid())-\(UInt32.random(in: 0...UInt32.max)).sock"
+        let (id, seen) = (UUID(), Lines())
+        let server = GateServer(path: path) { req, _ in
+            switch req {
+            case .acquire: return .success(.acquire(.granted(jobId: id, maxRuntimeSeconds: 60)))
+            case .release(let r): seen.add(r.jobId.uuidString); return .success(.release)
+            default: return .failure(WireError(.unknownOp, ""))
+            }
+        }
+        try server.start()
+        defer { server.stop() }
+        let err = Lines()
+        let c = RunContext(link: GateLink(path: path), env: [:], cwd: f.repo, stderr: { err.add($0) })
+        let r = f.remote(out: Lines(), err: Lines())
+        #expect(await offPool { RemoteRunner.run(on("true"), on: "w1", c, r) } == 80)
+        #expect(seen.all == [id.uuidString] && err.all.last?.contains("too old") == true)
+    }
+}
+
+/// The real scripts, run by the local bash.
+@Suite(.serialized) struct RemoteScriptTests {
+    private func workspace(_ f: FakeWorker, _ name: String, age: TimeInterval = 0) throws -> String {
+        let d = "\(f.home)/offload/\(name)"
+        try FileManager.default.createDirectory(atPath: d + "/src", withIntermediateDirectories: true)
+        try "cgate-workspace\nx\ny\n".write(toFile: d + "/.cgate-workspace", atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: d + "/.cgate-workspace")
+        return d
+    }
+
+    @Test func quotingSurvivesTheShell() throws {
+        let f = try FakeWorker()
+        for s in ["", "a'b", "$(touch \(f.dir)/pwned) `id` \\ \"x\" ; & | \n newline", "-n", "ü*?[a]"] {
+            let r = f.sh(RemoteScript(#"printf '%s' "$v""#, ["v": s]))
+            #expect(r.out == s && r.code == 0)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.dir + "/pwned"))
+    }
+
+    @Test func aCutOffScriptRunsNothing() throws {
+        let f = try FakeWorker()
+        let full = RemoteScript("touch \"$HOME/x\"").stdin
+        for cut in [full.count / 2, full.count - 14] {
+            _ = Exec.run(["/bin/bash", "-s"], stdin: full.prefix(cut))
+        }
+        _ = Exec.run([f.dir + "/bin/ssh", "w1", "bash -s"], stdin: full.prefix(full.count - 14))
+        #expect(!FileManager.default.fileExists(atPath: f.home + "/x"))
+    }
+
+    @Test func cleanupDeletesOnlyOwnOldWorkspaces() throws {
+        let f = try FakeWorker()
+        let fm = FileManager.default
+        let root = f.home + "/offload"
+        // A root cgate did not create is refused.
+        try fm.createDirectory(atPath: root + "/data", withIntermediateDirectories: true)
+        #expect(f.sh(RemoteScripts.cleanup(all: true)).code == 3)
+        #expect(f.sh(RemoteScripts.probe(keep: "", meminfo: f.dir + "/meminfo")).code == 3)
+        fm.createFile(atPath: root + "/.cgate-root", contents: nil)
+
+        let outside = f.dir + "/outside"
+        try fm.createDirectory(atPath: outside + "/src", withIntermediateDirectories: true)
+        try "cgate-workspace\n".write(toFile: outside + "/.cgate-workspace", atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(atPath: root + "/link-00000001", withDestinationPath: outside)
+        let week: TimeInterval = 8 * 86400
+        let old = try workspace(f, "old-00000002", age: week)
+        try fm.createSymbolicLink(atPath: old + "/src/out", withDestinationPath: outside)
+        try fm.createDirectory(atPath: old + "/src/ro", withIntermediateDirectories: true)
+        fm.createFile(atPath: old + "/src/ro/f", contents: nil)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: old + "/src/ro")
+        let busy = try workspace(f, "busy-00000003", age: week)
+        try "job \(Int(Date().timeIntervalSince1970) + 600)\n".write(toFile: busy + "/active", atomically: true, encoding: .utf8)
+        let unmarked = root + "/unmarked-00000004"
+        try fm.createDirectory(atPath: unmarked, withIntermediateDirectories: true)
+        let badName = try workspace(f, "no-hash", age: week)
+        let fresh = try workspace(f, "fresh-00000005")
+
+        let r = f.sh(RemoteScripts.cleanup(all: false))
+        #expect(r.code == 0 && r.out == "removed=old-00000002\n")
+        for p in [outside + "/src", outside + "/.cgate-workspace", root + "/data", busy, unmarked, badName, fresh] {
+            #expect(fm.fileExists(atPath: p), "\(p)")
+        }
+        #expect(!fm.fileExists(atPath: old))
+        #expect(try fm.contentsOfDirectory(atPath: root).filter { $0.hasPrefix(".trash") }.isEmpty)
+    }
+
+    @Test func cleanupKeepsTheNewestThree() throws {
+        let f = try FakeWorker()
+        for i in 1...5 { _ = try workspace(f, "p-0000000\(i)", age: Double(i) * 3600) }
+        FileManager.default.createFile(atPath: f.home + "/offload/.cgate-root", contents: nil)
+        #expect(f.sh(RemoteScripts.cleanup(all: false)).out.split(separator: "\n").sorted() ==
+            ["removed=p-00000004", "removed=p-00000005"])
+        #expect(f.sh(RemoteScripts.cleanup(all: true)).out.contains("removed=p-00000001"))
+    }
+
+    @Test func deletionsStayInsideSrc() throws {
+        let f = try FakeWorker()
+        let fm = FileManager.default
+        let ws = try workspace(f, "p-00000001")
+        let outside = f.dir + "/outside"
+        try fm.createDirectory(atPath: outside + "/empty", withIntermediateDirectories: true)
+        fm.createFile(atPath: outside + "/keep", contents: nil)
+        fm.createFile(atPath: ws + "/src2", contents: nil)
+        try fm.createSymbolicLink(atPath: ws + "/src/evil", withDestinationPath: outside)
+        try fm.createDirectory(atPath: ws + "/src/a/b", withIntermediateDirectories: true)
+        for n in ["a/b/gone", "-rf", "new\nline", "stay"] { fm.createFile(atPath: ws + "/src/" + n, contents: nil) }
+        let removed = ["evil/keep", "evil/empty/x", "../src2", "/etc/nothing", "a/../../src2", "a/b/gone", "-rf", "new\nline", "missing/x"]
+        let r = f.sh(RemoteScripts.applyManifest(workspace: "p-00000001", removed: removed, files: ["stay", "n\new"]))
+        #expect(r.code == 0)
+        #expect(fm.fileExists(atPath: outside + "/keep") && fm.fileExists(atPath: outside + "/empty") && fm.fileExists(atPath: ws + "/src2"))
+        #expect(try Set(fm.contentsOfDirectory(atPath: ws + "/src")) == ["evil", "stay"])
+        #expect(f.sh(RemoteScripts.manifest(workspace: "p-00000001")).out == "stay\0n\new\0")
+        #expect(f.sh(RemoteScripts.manifest(workspace: "../x")).code == 3)
+    }
+
+    @Test func claimRefusesForeignDirectoriesAndSecondRuns() throws {
+        let f = try FakeWorker()
+        #expect(f.sh(RemoteScripts.probe(keep: "", meminfo: f.dir + "/meminfo")).code == 0)
+        func claim(_ tree: String, _ job: UUID = UUID()) -> (code: Int32, out: String) {
+            f.sh(RemoteScripts.claim(workspace: "p-00000001", job: job, worktree: tree, prepareLimit: 60))
+        }
+        let job = UUID()
+        #expect(claim("/a", job).out == "claimed=1\n")
+        #expect(claim("/a").out == "busy=1\n")
+        #expect(f.sh(RemoteScripts.teardown(workspace: "p-00000001", job: UUID())).code == 0)
+        #expect(claim("/a").out == "busy=1\n")  // another job's teardown doesn't free it
+        #expect(f.sh(RemoteScripts.teardown(workspace: "p-00000001", job: job)).code == 0)
+        #expect(claim("/b").code == 3)
+        #expect(claim("/a").out == "claimed=1\n")
+    }
+}
+
+@Suite struct OffloadLogicTests {
+    @Test func logStreamStripsJoinsAndSkips() {
+        func e(_ s: Int, _ t: String) -> Data { Data((String(format: "2026-01-01T00:00:%02d.000000000Z ", s) + t).utf8) }
+        var l = LogStream()
+        let first = e(1, "one\n") + e(1, "same\n") + e(2, "two\n")
+        var got = Data()
+        for b in first { got.append(l.feed(Data([b]))) }  // any fragmentation
+        #expect(String(decoding: got, as: UTF8.self) == "one\nsame\ntwo\n")
+        #expect(l.feed(e(3, "cut")).isEmpty && l.end(complete: false).isEmpty)
+        let again = l.feed(e(1, "same\n") + e(2, "two\n") + e(2, "two-b\n") + e(3, "cut off\n"))
+        #expect(String(decoding: again, as: UTF8.self) == "two-b\ncut off\n")
+        // Long lines come in 16 KiB entries; the last one may lack a newline.
+        let long = String(repeating: "x", count: LogStream.chunk)
+        var m = LogStream()
+        let d = m.feed(e(1, long) + e(2, "tail\n") + e(3, "end"))
+        #expect(String(decoding: d + m.end(complete: true), as: UTF8.self) == long + "tail\nend")
+        #expect(LogStream.since(l, LogStream()) == "2026-01-01T00:00:01Z")
+        var plain = LogStream()
+        #expect(plain.feed(Data("Error response from daemon: something went wrong here\n".utf8)).count == 54)
+    }
+
+    @Test func fileSelection() {
+        let kinds: [String: FileList.Kind] = ["gone": .other, "link": .link, ".env": .linkToFile, "l2": .linkToFile]
+        let l = FileList.select(normal: ["a", "a", "gone", "link", "l2", ".env.example"],
+                                ignored: [".env", "x/prod.env", "node_modules/p/.env", "a/.venv/.env", "key.json"],
+                                envPatterns: [".env*", "*.env"]) { kinds[$0] ?? .file }
+        #expect(l == FileList(files: ["a", "link", "l2", ".env.example", "x/prod.env"], env: [".env.example", "x/prod.env"],
+                              linkedEnv: [".env"]))
+        #expect(l.removed(from: ["a", "old", ".env"]) == ["old"])
+    }
+
+    @Test func leadingCd() {
+        #expect(Project.leadingCd("cd /a/b && make") == "/a/b")
+        #expect(Project.leadingCd(" cd 'a b' && make") == "a b")
+        #expect(Project.leadingCd("cd \"a b\"&& make") == "a b")
+        for s in ["make", "cd a; make", "cd $X && make", "cd a b && make", "cd \"$X\" && make", "echo cd a && b"] {
+            #expect(Project.leadingCd(s) == nil, "\(s)")
+        }
+        #expect(Project.directory(command: ["cd sub && x"], cwd: "/w") == "/w/sub")
+        #expect(Project.directory(command: ["cd ~/p && x"], cwd: "/w", home: "/h") == "/h/p")
+        #expect(Project.directory(command: ["cd", "sub"], cwd: "/w") == "/w")
+    }
+
+    @Test func projectIdentity() {
+        let a = Project(worktree: "/d/finara-wt-1", commonDir: "/d/finara/.git")
+        let b = Project(worktree: "/d/finara-wt-2", commonDir: "/d/finara/.git")
+        #expect(a.id == b.id && a.workspace != b.workspace && a.workspace.hasPrefix("finara-"))
+        #expect(OffloadNames.id(name: "-ü x/..", path: "/").range(of: #"^x-\.\.-[0-9a-f]{8}$"#, options: .regularExpression) != nil)
+    }
+
+    @Test func containerArguments() throws {
+        var c = ProjectConfig()
+        c.image = "img"
+        c.caches = ["uv": "/home/cgate/.cache/uv", "nm": "web/node_modules"]
+        c.env = ["B": "2 $x", "A": "1"]
+        c.services = ["db": .init(image: "postgres:16", cpus: 1, memoryMB: 1024, readyCommand: "pg_isready")]
+        let p = Project(worktree: "/w/a,b", commonDir: "/w/a/.git")
+        let s = ContainerSpec(project: p, config: c, worker: Worker(name: "w"), job: UUID(), cwd: "/w/a,b/x",
+                              command: ["a 'b'"], remoteHome: "/home/u", uid: "1000", gid: "1000", workerCPUs: 4, image: "sha")
+        let a = s.jobArguments
+        func value(_ k: String, _ a: [String]) -> String? { a.firstIndex(of: k).map { a[$0 + 1] } }
+        #expect(value("--cpus", a) == "3.00" && value("--memory", a) == "3072m" && value("--memory-swap", a) == "3072m")
+        #expect(value("--user", a) == "1000:1000" && value("--cap-drop", a) == "ALL" && value("-w", a) == "/w/a,b/x")
+        #expect(a.contains("no-new-privileges") && !a.contains("--privileged") && !a.joined().contains("docker.sock"))
+        #expect(a.contains("type=bind,source=/home/u/offload/\(p.workspace)/src,\"target=/w/a,b\""))
+        #expect(a.contains("B=2 $x") && a.suffix(3).first != nil && a.last == "a 'b'")
+        #expect(!a.contains("--cap-add") && !a.contains("-p") && !a.contains("cgate.role=aux"))
+        #expect(s.directories.contains("offload/\(p.workspace)/src/web/node_modules"))
+        #expect(s.directories.contains("offload/\(p.workspace)/home/.cache/uv"))
+        #expect(s.services[0].arguments.last == "postgres:16" && s.services[0].arguments.contains("cgate.role=aux"))
+        #expect(ContainerSpec.argv(["make", "-j"]) == ["make", "-j"])
+        c.services["db"]!.memoryMB = 4096
+        #expect(ContainerSpec.share(c, Worker(name: "w"), workerCPUs: 8) == nil)
+    }
+
+    @Test func configErrors() {
+        for (json, text) in [(#"{}"#, "either image or dockerfile"), (#"{"image":"a","dockerfile":"b"}"#, "either"),
+                             (#"{"image":"-v"}"#, "invalid image"), (#"{"image":"a","x":1}"#, "unknown field 'x'"),
+                             (#"{"image":"a","artifacts":["../x"]}"#, "inside the worktree"),
+                             (#"{"image":"a","artifacts":["/x"]}"#, "inside the worktree"),
+                             (#"{"image":"a","caches":{"../c":"/x"}}"#, "invalid name"),
+                             (#"{"image":"a","caches":{"c":"/a/../x"}}"#, "invalid cache path"),
+                             (#"{"image":"a","env":{"A=B":"x"}}"#, "invalid variable name"),
+                             (#"{"image":"a","services":{"d":{"image":"p","memory":"5"}}}"#, "memory"),
+                             (#"{"image":"a","services":{"d":{"image":"p","privileged":true}}}"#, "unknown field"),
+                             (#"{"image":1}"#, "wrong type"), (#"{"#, "not valid JSON")] {
+            do {
+                _ = try ProjectConfig.parse(Data(json.utf8))
+                Issue.record("accepted \(json)")
+            } catch { #expect("\(error)".contains(text), "\(json): \(error)") }
+        }
+        #expect(throws: Never.self) { try ProjectConfig.parse(Data(OffloadCommand.template.utf8)) }
+        let c = try? ProjectConfig.parse(Data(#"{"image":"a","services":{"d":{"image":"p","memory":"1.5g"}}}"#.utf8))
+        #expect(c?.services["d"]?.memoryMB == 1536)
+    }
+
+    @Test func stampChangesWithEachInput() {
+        let s = ProjectConfig.Step(run: "r", inputs: ["l"])
+        func stamp(_ i: String, _ s: ProjectConfig.Step, _ e: [String: String] = [:], _ c: String? = "c") -> String {
+            ContainerSpec.stamp(image: i, step: s, env: e) { _ in c.map { Data($0.utf8) } }
+        }
+        let all = [stamp("i", s), stamp("j", s), stamp("i", .init(run: "q", inputs: ["l"])), stamp("i", s, ["A": "1"]), stamp("i", s, [:], "d"), stamp("i", s, [:], nil)]
+        #expect(Set(all).count == all.count && stamp("i", s) == all[0])
+    }
+
+    @Test func offloadCommandFiles() throws {
+        let f = try FakeWorker()
+        let out = Lines()
+        let cmd = OffloadCommand(link: GateLink(path: "/none"), cwd: f.repo, projectsDir: f.projects,
+                                 out: { out.add($0) }, err: { out.add($0) })
+        #expect(cmd.run(.initialize(repo: false)) == 0 && cmd.run(.initialize(repo: true)) == 1)
+        #expect(f.project.configPath(projects: f.projects) == f.project.userConfigPath(f.projects))
+        #expect(cmd.run(.never(reason: "why")) == 0)
+        #expect(f.project.answer(projects: f.projects) == ProjectAnswer(never: true, reason: "why"))
+        #expect(cmd.run(.reset) == 0 && f.project.answer(projects: f.projects) == nil)
+        #expect(cmd.run(.status) == 1 && out.all.last?.contains("not running") == true)
+    }
+}

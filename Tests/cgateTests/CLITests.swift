@@ -12,6 +12,22 @@ import Shared
             .run(RunOptions(maxRuntime: 300, session: nil, ticket: nil, command: ["make"], wait: true)))
     }
 
+    @Test func offload() throws {
+        #expect(try CLI.parse(["run", "--on", "ubuntu1", "--wait", "--max", "5m", "--", "make"]) ==
+            .run(RunOptions(maxRuntime: 300, session: nil, ticket: nil, command: ["make"], wait: true, worker: "ubuntu1")))
+        #expect(try CLI.parse(["run", "--local", "--ticket", "t1", "--", "make", "--on", "--local"]) ==
+            .run(RunOptions(maxRuntime: nil, session: nil, ticket: "t1", command: ["make", "--on", "--local"])))
+        #expect(try CLI.parse(["offload", "status"]) == .offload(.status))
+        #expect(try CLI.parse(["offload", "init", "--repo"]) == .offload(.initialize(repo: true)))
+        #expect(try CLI.parse(["offload", "never", "too", "small"]) == .offload(.never(reason: "too small")))
+        #expect(try CLI.parse(["offload", "cleanup", "--all"]) == .offload(.cleanup(all: true)))
+        for args in [["run", "--on", "a", "--local", "--", "x"], ["run", "--on", "a", "--ticket", "t", "--", "x"],
+                     ["run", "--on", "-x", "--", "x"], ["run", "--on", "--", "x"], ["offload"], ["offload", "x"],
+                     ["offload", "status", "x"], ["offload", "cleanup", "--al"]] {
+            #expect(throws: UsageError.self, "\(args)") { try CLI.parse(args) }
+        }
+    }
+
     @Test func gitLabel() {
         #expect(GitLabel.format(toplevel: "/x/myrepo", branch: "feature-x")
                 == "myrepo (feature-x)")
