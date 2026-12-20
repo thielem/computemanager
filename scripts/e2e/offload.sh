@@ -32,10 +32,20 @@ J')
 hash8() { printf %s "$1" | shasum -a 256 | cut -c1-8; }
 REPO2="$(dirname "$REPO")/second/cme2e"
 WS="cme2e-$(hash8 "$REPO")" WS2="cme2e-$(hash8 "$REPO2")" CACHE="cme2e-$(hash8 "$REPO/.git")"
+# Retries while the worker can't be reached, so an outage never looks like "nothing there".
+remote() {
+  local out rc
+  for _ in $(seq 24); do
+    out=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$W" "$@" </dev/null); rc=$?
+    [[ $rc -ne 255 ]] && { [[ -z "$out" ]] || printf '%s\n' "$out"; return $rc; }
+    sleep 5
+  done
+  echo UNREACHABLE; return 255
+}
 # Everything this run made on the worker, also after an abort: first our processes here, then
 # containers and networks of our two workspaces, the directory, and the image of our repository.
 clean_worker() {
-  local p ws there=""
+  local p ws there="" left=""
   [[ "$R $WS $WS2 $CACHE" =~ ^\.cme2e-[A-Za-z0-9]{8}(\ cme2e-[0-9a-f]{8}){3}$ ]] || return 0
   for p in $(jobs -p); do pkill -KILL -P "$p"; kill -KILL "$p"; done 2>/dev/null
   stop_host
@@ -43,9 +53,13 @@ clean_worker() {
     there+="docker ps -aq --filter label=cgate.workspace=$ws | xargs -r docker rm -f -v >/dev/null; "
     there+="docker network ls -q --filter label=cgate.workspace=$ws | xargs -r docker network rm >/dev/null; "
   done
-  # Twice: a script that was still going on can't create anything once the directory is gone.
-  if remote "$there rm -rf -- \"\${HOME:?}/$R\"; $there docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=cgate:$CACHE-*' | xargs -r docker rmi >/dev/null; [ ! -e \"\$HOME/$R\" ]"; then R=""
+  for ws in "$WS" "$WS2"; do left+="docker ps -a --filter label=cgate.workspace=$ws --format '{{.Names}}'; "; done
+  # A script that was still going on (e.g. pulling an image) can create one more container after
+  # the directory is gone. So again after a few seconds; what comes even later is not found.
+  if remote "$there rm -rf -- \"\${HOME:?}/$R\"; $there sleep 8; $there docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=cgate:$CACHE-*' | xargs -r docker rmi >/dev/null; [ ! -e \"\$HOME/$R\" ]"; then R=""
   else echo "could not clean up on $W: ~/$R, workspaces $WS $WS2"; R=""; fi
+  left=$(remote "$left")
+  [[ -z "$left" ]] || echo "left on $W: $left"
 }
 trap clean_worker EXIT
 trap 'exit 130' INT TERM
@@ -86,16 +100,6 @@ echo hash >"$REPO/#notes"; echo semi >"$REPO/;semi"
 echo "SECRET=s3cret" >"$REPO/.env"; echo no >"$REPO/a.key"
 cd "$REPO" || exit 1
 
-# Retries while the worker can't be reached, so an outage never looks like "nothing there".
-remote() {
-  local out rc
-  for _ in $(seq 24); do
-    out=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$W" "$@" </dev/null); rc=$?
-    [[ $rc -ne 255 ]] && { [[ -z "$out" ]] || printf '%s\n' "$out"; return $rc; }
-    sleep 5
-  done
-  echo UNREACHABLE; return 255
-}
 # Containers and networks of our workspace.
 jobs_there() { remote "docker ps -aq --filter label=cgate.workspace=$WS; docker network ls -q --filter label=cgate.workspace=$WS" | wc -l | tr -d ' '; }
 # --wait: a network outage while preparing is retried by cgate itself. run_once: one try.
