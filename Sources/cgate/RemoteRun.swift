@@ -1,0 +1,546 @@
+import Darwin
+import Foundation
+import Shared
+
+struct RemoteContext: Sendable {
+    var shell = RemoteShell()
+    var projectsDir = Paths.offloadProjectsDirectory
+    var artifactsDir = Paths.artifactsDirectory
+    var prepareLimit = Defaults.offloadPrepareLimit
+    var retryInterval = Defaults.offloadRetryInterval
+    /// Added to max + grace before contact counts as lost.
+    var lostMargin: TimeInterval = 60
+    /// How long a requested stop is retried while the worker can't be reached.
+    var stopLimit: TimeInterval = 120
+    var reconnectMax: TimeInterval = 15
+    var meminfo = "/proc/meminfo"
+    var stdout: @Sendable (Data) -> Void = { Exec.write($0, to: 1) }
+    var rawStderr: @Sendable (Data) -> Void = { Exec.write($0, to: 2) }
+}
+
+/// Why a job has to end before its command does.
+enum StopCause: Equatable {
+    case gate(StopReason)
+    case signal(Int32)
+}
+
+/// Heartbeats for a worker lease on their own thread; collects stop requests from the app and
+/// from signals. Re-registers the lease if the app restarted.
+final class LeaseMonitor: @unchecked Sendable {  // guarded by lock
+    private let lock = NSLock()
+    private let ctx: RunContext
+    private let acquire: AcquireRequest
+    private let grace: TimeInterval
+    private let max: TimeInterval
+    private var job: UUID
+    private var startedAt = Date()
+    private var phase = LeasePhase.preparing
+    private var stop: StopCause?
+    private var signals = 0
+    private var ended = false
+    private var softNoticed = false
+
+    init(_ ctx: RunContext, acquire: AcquireRequest, job: UUID, max: TimeInterval, grace: TimeInterval) {
+        self.ctx = ctx
+        self.acquire = acquire
+        self.job = job
+        self.max = max
+        self.grace = grace
+        Thread.detachNewThread { [self] in
+            while !lock.withLock({ ended }) {
+                beat()
+                Thread.sleep(forTimeInterval: ctx.heartbeatInterval)
+            }
+        }
+    }
+
+    var cause: StopCause? { lock.withLock { stop } }
+    /// A second Ctrl-C: leave at once.
+    var impatient: Bool { lock.withLock { signals > 1 } }
+
+    func signal(_ s: Int32) {
+        lock.withLock {
+            signals += 1
+            if stop == nil { stop = .signal(s) }
+        }
+    }
+
+    func running() {
+        lock.withLock { phase = .running; startedAt = Date() }
+        beat()
+    }
+
+    func release(exitCode: Int32?, reason: ReleaseReason) {
+        let id = lock.withLock { ended = true; return job }
+        _ = try? ctx.link.call(.release(ReleaseRequest(jobId: id, exitCode: exitCode, reason: reason)))
+    }
+
+    private func beat() {
+        let (id, phase, startedAt, over) = lock.withLock { (job, self.phase, self.startedAt, ended) }
+        guard !over, let reply = try? ctx.link.call(.heartbeat(JobHeartbeatRequest(jobId: id, phase: phase))) else { return }
+        switch reply {
+        case .heartbeat(.softStop(let r)):
+            guard lock.withLock({ defer { softNoticed = true }; return !softNoticed }) else { return }
+            ctx.stderr(r == .walltime ? CgateMessage.walltimeNotice(command: acquire.command, max: max, grace: grace)
+                       : r == .userKill ? CgateMessage.jobStopNotice(command: acquire.command)
+                       : CgateMessage.softStopNotice)
+        case .heartbeat(.hardStop(let r)):
+            lock.withLock { if stop == nil { stop = .gate(r) } }
+        case .heartbeat(.unknownJob):
+            var re = acquire
+            re.maxRuntimeSeconds = max
+            re.reattach = Reattach(jobId: id, startedAt: startedAt)
+            re.phase = phase
+            guard !lock.withLock({ ended }) else { return }  // released meanwhile
+            _ = try? ctx.link.call(.acquire(re))
+        default: break
+        }
+    }
+}
+
+/// `cgate run --on <worker>` (docs/design.md §12.6).
+struct RemoteRunner {
+    enum Failure: Error, Equatable {
+        /// The worker can't take the job now; `--wait` tries again.
+        case unavailable(String)
+        case failed(String)
+        case stopped
+    }
+
+    let options: RunOptions
+    let workerName: String
+    let ctx: RunContext
+    let remote: RemoteContext
+
+    static func run(_ o: RunOptions, on worker: String, _ ctx: RunContext, _ remote: RemoteContext = .init()) -> Int32 {
+        RemoteRunner(options: o, workerName: worker, ctx: ctx, remote: remote).run()
+    }
+
+    private func refuse(_ reason: String) -> Int32 {
+        ctx.stderr(CgateMessage.workerUnavailable(workerName, reason))
+        return CgateExit.workerUnavailable
+    }
+
+    private func run() -> Int32 {
+        let dir = Project.directory(command: options.command, cwd: ctx.cwd)
+        guard let project = Project.locate(dir) else { return refuse("\(dir) is not in a git repository") }
+        guard let path = project.configPath(projects: remote.projectsDir) else {
+            return refuse("no offload config for this project; create one with `cgate offload init`")
+        }
+        let config: ProjectConfig, dockerfile: String?
+        do {
+            config = try ProjectConfig.parse(Data(contentsOf: URL(fileURLWithPath: path)))
+            guard config.offload else { return refuse("this project is marked local-only in \(path)") }
+            dockerfile = try config.dockerfile.map {
+                let f = $0.hasPrefix("/") ? $0 : (path as NSString).deletingLastPathComponent + "/" + $0
+                guard let d = FileManager.default.contents(atPath: f) else { throw ProjectConfigError("can't read \(f)") }
+                return String(decoding: d, as: UTF8.self)
+            }
+        } catch {
+            return refuse("\(path): \(error)")
+        }
+
+        let text = options.command.count == 1 ? options.command[0] : options.command.map(shellQuote).joined(separator: " ")
+        let acq = AcquireRequest(sessionId: options.session ?? SessionLookup.resolve(env: ctx.env), cwd: ctx.cwd,
+                                 command: text, pid: getpid(), maxRuntimeSeconds: options.maxRuntime,
+                                 messagingSocket: ctx.env[ClaudeMessaging.socketEnv],
+                                 label: GitLabel.compute(cwd: project.worktree), worker: workerName,
+                                 workspace: project.workspace)
+
+        let signals = SignalBox()
+        let sources = ctx.forwardSignals ? signals.install() : []
+        defer { sources.forEach { $0.cancel() } }
+        var told: String?
+        while true {
+            let unavailable: String
+            switch attempt(acq, project, config, dockerfile, signals) {
+            case .done(let code): return code
+            case .again(let why): unavailable = why
+            }
+            guard options.wait else { return refuse(unavailable) }
+            if told != unavailable {
+                ctx.stderr("worker \(workerName) unavailable: \(unavailable); waiting, the command starts by itself")
+                told = unavailable
+            }
+            let end = Date().addingTimeInterval(remote.retryInterval)
+            while Date() < end {
+                if let s = signals.first { return 128 + s }
+                Thread.sleep(forTimeInterval: min(0.1, remote.retryInterval))
+            }
+        }
+    }
+
+    private enum Attempt { case done(Int32), again(String) }
+
+    private func attempt(_ acq: AcquireRequest, _ project: Project, _ config: ProjectConfig, _ dockerfile: String?,
+                         _ signals: SignalBox) -> Attempt {
+        let reply: GateReply
+        do {
+            reply = try ctx.link.call(.acquire(acq))
+        } catch {
+            return .done(refuse(error is WireError ? CgateMessage.appTooOld : CgateMessage.appNotRunning))
+        }
+        switch reply {
+        case .acquire(.workerGranted(let id, let max, let grace, let worker)):
+            let m = LeaseMonitor(ctx, acquire: acq, job: id, max: max, grace: grace)
+            signals.monitor = m
+            defer { signals.monitor = nil }
+            return Job(runner: self, project: project, config: config, dockerfile: dockerfile, worker: worker, id: id,
+                       max: max, grace: grace, monitor: m).run()
+        case .acquire(.workerUnavailable(let reason, let retry)):
+            return retry ? .again(reason) : .done(refuse(reason))
+        case .acquire(.off(let m)):
+            ctx.stderr(m)
+            return .done(CgateExit.gateOff)
+        // An app that doesn't know workers answered as for a local run: give the slot back.
+        case .acquire(.granted(let id, _, _)):
+            _ = try? ctx.link.call(.release(ReleaseRequest(jobId: id, exitCode: nil, reason: .spawnFailed)))
+            return .done(refuse(CgateMessage.appTooOld))
+        case .acquire(.busy(let t)):
+            _ = try? ctx.link.call(.cancelTicket(CancelTicketRequest(ticket: t.id)))
+            return .done(refuse(CgateMessage.appTooOld))
+        default:
+            return .done(refuse(CgateMessage.appTooOld))
+        }
+    }
+
+    // MARK: One job
+
+    private struct Job {
+        let runner: RemoteRunner
+        let project: Project
+        let config: ProjectConfig
+        let dockerfile: String?
+        let worker: Worker
+        let id: UUID
+        let max: TimeInterval
+        let grace: TimeInterval
+        let monitor: LeaseMonitor
+
+        var ctx: RunContext { runner.ctx }
+        var remote: RemoteContext { runner.remote }
+
+        func run() -> Attempt {
+            let began = Date()
+            let limit = began.addingTimeInterval(remote.prepareLimit)
+            let spec: ContainerSpec
+            do {
+                spec = try prepare(limit: limit)
+                try start(spec)
+            } catch {
+                if error as? Failure != .unavailable(Self.lostAtStart) { teardown(tries: 1) }
+                return giveUp(error as? Failure ?? .failed("\(error)"), expired: Date() >= limit)
+            }
+            monitor.running()
+            ctx.stderr("cgate: running on \(worker.name) (prepared in \(DurationFormat.format(Date().timeIntervalSince(began))))")
+            return .done(follow())
+        }
+
+        static let lostAtStart = "connection lost while starting the command"
+
+        private func giveUp(_ f: Failure, expired: Bool) -> Attempt {
+            switch f {
+            case .stopped:
+                if let c = monitor.cause { return .done(stopped(c)) }
+                monitor.release(exitCode: nil, reason: .spawnFailed)
+                ctx.stderr(CgateMessage.prepareFailed(worker.name, "it took longer than \(DurationFormat.format(remote.prepareLimit))"))
+                return .done(CgateExit.workerUnavailable)
+            case .unavailable(Self.lostAtStart):  // it may be running
+                monitor.release(exitCode: nil, reason: .exited)
+                ctx.stderr(CgateMessage.workerLost(worker.name))
+                return .done(CgateExit.workerLost)
+            case .unavailable(let why):
+                monitor.release(exitCode: nil, reason: .spawnFailed)
+                return .again(why)
+            case .failed(let why):
+                monitor.release(exitCode: nil, reason: .spawnFailed)
+                ctx.stderr(CgateMessage.prepareFailed(worker.name, why))
+                return .done(CgateExit.workerUnavailable)
+            }
+        }
+
+        private func stopped(_ c: StopCause) -> Int32 {
+            switch c {
+            case .gate(let r):
+                monitor.release(exitCode: nil, reason: .killed)
+                ctx.stderr(r == .walltime ? CgateMessage.walltimeKilled(max: max) : CgateMessage.stoppedByUser)
+                return CgateExit.forHardStop(r)
+            case .signal(let s):
+                monitor.release(exitCode: nil, reason: .interrupted)
+                return 128 + s
+            }
+        }
+
+        // MARK: Steps
+
+        /// Run a script; its `key=value` output. stderr goes to ours.
+        @discardableResult
+        private func call(_ s: RemoteScript, until: Date, stoppable: Bool = true) throws -> [String: String] {
+            RemoteOutput.parse(String(decoding: try callRaw(s, until: until, stoppable: stoppable), as: UTF8.self))
+        }
+
+        private func callRaw(_ s: RemoteScript, until: Date, stoppable: Bool) throws -> Data {
+            var out = Data()
+            let r = Exec.run([remote.shell.ssh] + remote.shell.sshArguments(worker), stdin: s.stdin,
+                             cancelled: { (stoppable && monitor.cause != nil) || Date() >= until },
+                             out: { out.append($0) }, err: remote.rawStderr)
+            switch r {
+            case .exited(0): return out
+            case .exited(255), .signalled, .notStarted: throw Failure.unavailable("not reachable over SSH")
+            case .exited(3): throw Failure.failed(RemoteOutput.parse(String(decoding: out, as: UTF8.self))["error"] ?? "unknown error")
+            case .exited(let c): throw Failure.failed("remote script failed (\(c))")
+            case .cancelled: throw Failure.stopped
+            }
+        }
+
+        private func prepare(limit: Date) throws -> ContainerSpec {
+            let p = try call(RemoteScripts.probe(keep: project.workspace, meminfo: remote.meminfo), until: limit)
+            if let why = Capacity.problem(p, worker.availability) { throw Failure.unavailable(why) }
+            guard let uid = p["uid"], let gid = p["gid"], let home = p["home"], home.hasPrefix("/"),
+                  let cpus = p["cpus"].flatMap(Double.init) else { throw Failure.failed("unexpected answer from the worker") }
+            guard uid != "0" else { throw Failure.failed("the SSH user must not be root") }
+            guard ContainerSpec.share(config, worker, workerCPUs: cpus) != nil else {
+                throw Failure.failed("the services leave no CPU or memory for the command")
+            }
+            let c = try call(RemoteScripts.claim(workspace: project.workspace, job: id, worktree: project.worktree,
+                                                 prepareLimit: remote.prepareLimit), until: limit)
+            guard c["claimed"] == "1" else { throw Failure.unavailable("the workspace is in use") }
+            try sync(limit: limit)
+
+            let tag = dockerfile.map { "cgate:\(project.id)-\(OffloadNames.sha256(Data($0.utf8)).prefix(12))" } ?? config.image!
+            let image = try call(RemoteScripts.image(tag: tag, dockerfile: dockerfile), until: limit)["image"] ?? ""
+            guard !image.isEmpty else { throw Failure.failed("no image") }
+            let spec = ContainerSpec(project: project, config: config, worker: worker, job: id, cwd: ctx.cwd,
+                                     command: runner.options.command, remoteHome: home, uid: uid, gid: gid,
+                                     workerCPUs: cpus, image: image)
+            try call(RemoteScripts.services(workspace: project.workspace, job: id, directories: spec.directories,
+                                            spec.services), until: limit)
+            for (i, s) in config.setup.enumerated() {
+                let stamp = ContainerSpec.stamp(image: image, step: s, env: config.env) {
+                    FileManager.default.contents(atPath: project.worktree + "/" + $0)
+                }
+                try call(RemoteScripts.step(workspace: project.workspace, stampName: "setup-\(i)", stamp: stamp,
+                                            what: "setup step \(i + 1)",
+                                            arguments: spec.stepArguments("setup-\(i)", s.run)), until: limit)
+            }
+            for (i, line) in config.before.enumerated() {
+                try call(RemoteScripts.step(workspace: project.workspace, stampName: nil, stamp: "",
+                                            what: "before step \(i + 1)",
+                                            arguments: spec.stepArguments("before-\(i)", line)), until: limit)
+            }
+            return spec
+        }
+
+        private func sync(limit: Date) throws {
+            var patterns = Defaults.offloadEnvPatterns
+            if case .offloadStatus(let s)? = try? ctx.link.call(.offloadStatus) { patterns = s.settings.envPatterns }
+            for attempt in 0..<2 {
+                guard let list = FileList.build(worktree: project.worktree, envPatterns: patterns) else {
+                    throw Failure.failed("can't list the files of \(project.worktree)")
+                }
+                let old = FileList.split(try callRaw(RemoteScripts.manifest(workspace: project.workspace), until: limit, stoppable: true))
+                try call(RemoteScripts.applyManifest(workspace: project.workspace, removed: list.removed(from: old),
+                                                     files: list.manifest), until: limit)
+                var ok = true
+                for (files, flags) in [(list.files, "-rlpt"), (list.linkedEnv, "-Lpt")] where !files.isEmpty {
+                    switch try rsync([flags, "--from0", "--files-from=-", project.worktree + "/",
+                                      "\(worker.sshHost):offload/\(project.workspace)/src/"], files, limit: limit) {
+                    case 0: break
+                    case 23, 24: ok = false  // a file changed or vanished meanwhile: list again
+                    case 255: throw Failure.unavailable("not reachable over SSH")
+                    case let c: throw Failure.failed("rsync failed (\(c))")
+                    }
+                }
+                let env = list.env + list.linkedEnv
+                if ok || attempt == 1, !env.isEmpty {
+                    try call(RemoteScripts.protect(workspace: project.workspace, files: env), until: limit)
+                }
+                if ok { return }
+            }
+            throw Failure.failed("rsync could not copy all files")
+        }
+
+        private func rsync(_ args: [String], _ files: [String], limit: Date) throws -> Int32 {
+            var list = Data()
+            for f in files { list.append(Data(f.utf8)); list.append(0) }
+            switch Exec.run([remote.shell.rsync, "-e", remote.shell.rsyncTransport, "--timeout=60"] + args, stdin: list,
+                            cancelled: { monitor.cause != nil || Date() >= limit }, err: remote.rawStderr) {
+            case .exited(let c): return c
+            case .cancelled: throw Failure.stopped
+            case .signalled, .notStarted: throw Failure.failed("rsync could not run")
+            }
+        }
+
+        /// If the connection drops here, the command may or may not have started: ask again.
+        private func start(_ spec: ContainerSpec) throws {
+            let script = RemoteScripts.start(workspace: project.workspace, job: id,
+                                             limit: max + grace + Defaults.offloadWatchdogMargin,
+                                             arguments: spec.jobArguments)
+            for attempt in 0..<6 {
+                if attempt > 0 { Thread.sleep(forTimeInterval: min(2, remote.reconnectMax)) }
+                do {
+                    try call(script, until: Date().addingTimeInterval(60), stoppable: false)
+                    return
+                } catch Failure.unavailable { continue } catch Failure.stopped { continue }
+            }
+            throw Failure.unavailable(Self.lostAtStart)
+        }
+
+        // MARK: Follow
+
+        private func follow() -> Int32 {
+            let deadline = Date().addingTimeInterval(max + grace + Defaults.offloadWatchdogMargin + remote.lostMargin)
+            let stopper = Stopper(monitor: monitor, remote: remote, worker: worker, job: id)
+            defer { stopper.finish() }
+            var (out, err) = (LogStream(), LogStream())
+            var pause: TimeInterval = 0
+            func over() -> Bool { Date() >= deadline || monitor.impatient || stopper.gaveUp }
+
+            while !over() {
+                let opened = Date()
+                let r = Exec.run([remote.shell.ssh] + remote.shell.sshArguments(worker),
+                                 stdin: RemoteScripts.logs(job: id, since: LogStream.since(out, err)).stdin,
+                                 cancelled: over,
+                                 out: { remote.stdout(out.feed($0)) }, err: { remote.rawStderr(err.feed($0)) })
+                let complete = r == .exited(0)
+                remote.stdout(out.end(complete: complete))
+                remote.rawStderr(err.end(complete: complete))
+                if over() { break }
+                let s = try? call(RemoteScripts.inspect(workspace: project.workspace, job: id),
+                                  until: Date().addingTimeInterval(30), stoppable: false)
+                switch s?["state"] {
+                case "exited"?, "dead"?:
+                    if complete { return finish(s!) }
+                case "missing"?:  // removed by the app, or by someone on the worker
+                    if let c = monitor.cause { return stopped(c) }
+                    return lost()
+                default: break
+                }
+                pause = Date().timeIntervalSince(opened) > 30 ? 1 : min(Swift.max(pause * 2, 1), 15)
+                let until = Date().addingTimeInterval(min(pause, remote.reconnectMax))
+                while Date() < until, !over() { Thread.sleep(forTimeInterval: 0.05) }
+            }
+            if let c = monitor.cause {
+                ctx.stderr("cgate: could not confirm the stop; \(worker.name) ends the job at its time limit")
+                return stopped(c)
+            }
+            return lost()
+        }
+
+        private func lost() -> Int32 {
+            monitor.release(exitCode: nil, reason: .exited)
+            ctx.stderr(CgateMessage.workerLost(worker.name))
+            return CgateExit.workerLost
+        }
+
+        private func finish(_ s: [String: String]) -> Int32 {
+            fetchArtifacts()
+            teardown(tries: 3)
+            if let c = monitor.cause { return stopped(c) }
+            let code = s["code"].flatMap(Int32.init) ?? CgateExit.workerLost
+            if s["expired"] == "1" {
+                monitor.release(exitCode: code, reason: .killed)
+                ctx.stderr(CgateMessage.walltimeKilled(max: max))
+                return CgateExit.walltimeKill
+            }
+            if s["oom"] == "true" {
+                let share = ContainerSpec.share(config, worker, workerCPUs: worker.cpus)?.memoryMB ?? 0
+                ctx.stderr("cgate: out of memory on \(worker.name) (limit for the command: \(share) MB)")
+            }
+            monitor.release(exitCode: code, reason: .exited)
+            return code
+        }
+
+        private func teardown(tries: Int) {
+            for i in 0..<tries {
+                if i > 0 { Thread.sleep(forTimeInterval: min(2, remote.reconnectMax)) }
+                if (try? call(RemoteScripts.teardown(workspace: project.workspace, job: id),
+                              until: Date().addingTimeInterval(30), stoppable: false)) != nil { return }
+            }
+        }
+
+        private func fetchArtifacts() {
+            guard !config.artifacts.isEmpty, monitor.cause == nil else { return }
+            Self.pruneArtifacts(remote.artifactsDir)
+            let dir = "\(remote.artifactsDir)/\(RemoteScripts.id(id))"
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            // No -l: links are skipped, so nothing can point outside the directory.
+            let code = try? rsync(["-rpt", "--from0", "--files-from=-",
+                                   "\(worker.sshHost):offload/\(project.workspace)/src/", dir + "/"],
+                                  config.artifacts, limit: Date().addingTimeInterval(600))
+            switch code {
+            case 0?: ctx.stderr("cgate: artifacts: \(dir)")
+            case 23?: ctx.stderr("cgate: artifacts (some were missing): \(dir)")
+            default: ctx.stderr("cgate: artifacts could not be fetched")
+            }
+        }
+
+        /// Job directories older than a week.
+        static func pruneArtifacts(_ root: String) {
+            let fm = FileManager.default
+            for name in (try? fm.contentsOfDirectory(atPath: root)) ?? [] where UUID(uuidString: name) != nil {
+                let p = root + "/" + name
+                guard let a = try? fm.attributesOfItem(atPath: p), a[.type] as? FileAttributeType == .typeDirectory,
+                      let m = a[.modificationDate] as? Date, Date().timeIntervalSince(m) > 7 * 86400 else { continue }
+                try? fm.removeItem(atPath: p)
+            }
+        }
+    }
+}
+
+/// Waits for a stop request, then stops the container; the log stream ends by itself after that.
+private final class Stopper: @unchecked Sendable {  // guarded by lock
+    private let lock = NSLock()
+    private var over = false
+    private var failed = false
+
+    init(monitor: LeaseMonitor, remote: RemoteContext, worker: Worker, job: UUID) {
+        Thread.detachNewThread { [self] in
+            while monitor.cause == nil {
+                if lock.withLock({ over }) { return }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            let limit = Date().addingTimeInterval(remote.stopLimit)
+            while !lock.withLock({ over }) {
+                let r = Exec.run([remote.shell.ssh] + remote.shell.sshArguments(worker), stdin: RemoteScripts.stop(job: job).stdin,
+                                 cancelled: { Date() >= limit })
+                if r == .exited(0) { return }
+                if Date() >= limit { lock.withLock { failed = true }; return }
+                Thread.sleep(forTimeInterval: min(2, remote.reconnectMax))
+            }
+        }
+    }
+
+    var gaveUp: Bool { lock.withLock { failed } }
+    func finish() { lock.withLock { over = true } }
+}
+
+/// Signals of the cgate process: the current job's monitor gets them; between tries they end the wait.
+private final class SignalBox: @unchecked Sendable {  // guarded by lock
+    private let lock = NSLock()
+    private var got: Int32?
+    private var _monitor: LeaseMonitor?
+
+    var first: Int32? { lock.withLock { got } }
+    var monitor: LeaseMonitor? {
+        get { lock.withLock { _monitor } }
+        set {
+            let pending: Int32? = lock.withLock { _monitor = newValue; return got }
+            if let newValue, let pending { newValue.signal(pending) }
+        }
+    }
+
+    func install() -> [DispatchSourceSignal] {
+        [SIGINT, SIGTERM, SIGHUP].map { sig in
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            s.setEventHandler { [self] in
+                let m: LeaseMonitor? = lock.withLock { if got == nil { got = sig }; return _monitor }
+                m?.signal(sig)
+            }
+            s.resume()
+            return s
+        }
+    }
+}

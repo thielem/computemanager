@@ -68,6 +68,12 @@ public enum RemoteScripts {
           done < <(ls -t "$root"/*/.cgate-workspace 2>/dev/null)
           return 0
         }
+        # Uses $meminfo and $dr (Docker's directory).
+        capacity() {
+          printf 'ram_kb=%s\n' "$(awk '/^MemAvailable:/ {print $2}' "$meminfo" 2>/dev/null)"
+          printf 'disk_kb=%s\n' "$(df -Pk "$1" | awk 'NR==2 {print $4}')"
+          printf 'docker_disk_kb=%s\n' "$(df -Pk "$dr" 2>/dev/null | awk 'NR==2 {print $4}')"
+        }
         set_active() { printf '%s %s\n' "$1" "$2" > "$root/$ws/active.new" && mv -f "$root/$ws/active.new" "$root/$ws/active"; }
         remove_job() {
           local ids nets id rest
@@ -101,11 +107,20 @@ public enum RemoteScripts {
             root_ok || die "~/offload exists but was not created by cgate"
             chmod 700 "$root"
             cleanup_ws "$keep" "$max" "$age"
-            printf 'ram_kb=%s\n' "$(awk '/^MemAvailable:/ {print $2}' "$meminfo" 2>/dev/null)"
-            printf 'disk_kb=%s\n' "$(df -Pk "$root" | awk 'NR==2 {print $4}')"
-            printf 'docker_disk_kb=%s\n' "$(df -Pk "$dr" 2>/dev/null | awk 'NR==2 {print $4}')"
+            capacity "$root"
             printf 'cpus=%s\nuid=%s\ngid=%s\nhome=%s\n' "$(nproc)" "$(id -u)" "$(id -g)" "$HOME"
             """#, ["keep": keep, "max": String(maxWorkspaces), "age": String(Int(maxAge / 60)), "meminfo": meminfo])
+    }
+
+    /// Capacity only, changes nothing (`cgate offload status`).
+    public static func status() -> RemoteScript {
+        RemoteScript(#"""
+            local dr d n=0
+            dr=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) && [ -n "$dr" ] || die "Docker is not usable"
+            capacity "$HOME"
+            for d in "$root"/*; do usable "$d" && n=$((n + 1)); done
+            printf 'workspaces=%s\n' "$n"
+            """#, ["meminfo": "/proc/meminfo"])
     }
 
     /// Delete old workspaces; `all`: every workspace not in use, and the caches if none is.
@@ -202,7 +217,7 @@ public enum RemoteScripts {
     public static func protect(workspace: String, files: [String]) -> RemoteScript {
         RemoteScript(#"""
             usable "$root/$ws" || die "workspace missing"
-            cd -P -- "$root/$ws/src" && xargs -0 chmod 600 -- || die "can't protect the env files"
+            cd -P -- "$root/$ws/src" && xargs -0 chmod 600 || die "can't protect the env files"
             """#, ["ws": workspace], data: nulList(files.map { "./" + $0 }))
     }
 

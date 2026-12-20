@@ -1,6 +1,6 @@
 // DEBUG/E2E only: headless GateService host for scripts/e2e (no GUI, no fand).
 //
-//   gatehost serve --socket <path> [--slots N] [--default-max <secs>] [--level on|noMore|…] [--push]
+//   gatehost serve --socket <path> [--slots N] [--default-max <secs>] [--grace <secs>] [--level on|noMore|…] [--push]
 //       Hosts GateService on <path>. Logs every request ("req <json>") and every status change
 //       ("status <json>") to stdout. Without --push, notices are NOT pushed to Claude Code
 //       messaging sockets (hook delivery only).
@@ -46,6 +46,7 @@ case "serve":
     var settings = GateSettings()
     if let s = opt("--slots").flatMap(Int.init) { settings.slots = s }
     if let m = opt("--default-max").flatMap(TimeInterval.init) { settings.defaultMaxRuntimeSeconds = m }
+    if let g = opt("--grace").flatMap(TimeInterval.init) { settings.walltimeGraceSeconds = g }
     let level = opt("--level").flatMap(GateLevel.init(rawValue:)) ?? .on
     let push = flag("--push")
     let service = GateService(settings: settings, level: level, clock: { Date() },

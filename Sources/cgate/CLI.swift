@@ -3,13 +3,14 @@ import Shared
 
 /// Parsed cgate invocation. Hand-rolled parser (no dependencies).
 ///
-///   cgate run [--wait] [--max <dur>] [--session <id>] [--ticket <id>] -- <cmd...>
+///   cgate run [--wait] [--max <dur>] [--session <id>] [--ticket <id>] [--on <worker> | --local] -- <cmd...>
 ///   cgate wait --ticket <id>
 ///   cgate hook            (reads Claude Code hook JSON on stdin)
 ///   cgate status
 ///   cgate slots <n>
 ///   cgate fan auto|performance|max
 ///   cgate nice off|<0-19>
+///   cgate offload status|init [--repo]|never [<reason>]|reset|cleanup [--all]
 enum Command: Equatable {
     case run(RunOptions)
     case wait(ticket: String)
@@ -19,6 +20,7 @@ enum Command: Equatable {
     case fan(FanMode)
     /// "Reprioritize heavy jobs": nil = off, else the niceness for `cgate run` children.
     case nice(Int?)
+    case offload(OffloadAction)
     case help
 }
 
@@ -29,6 +31,8 @@ struct RunOptions: Equatable {
     var command: [String]
     /// Busy → keep the ticket, wait for the slot, then run (instead of exit 75).
     var wait = false
+    /// Run on this worker instead of this Mac.
+    var worker: String?
 }
 
 struct UsageError: Error, Equatable, CustomStringConvertible {
@@ -38,15 +42,20 @@ struct UsageError: Error, Equatable, CustomStringConvertible {
 enum CLI {
     static let usage = """
         usage: cgate run [--wait] [--max <dur>] [--session <id>] [--ticket <id>] -- <cmd...>
+               cgate run --on <worker> | --local [--wait] [--max <dur>] [--session <id>] -- <cmd...>
                cgate wait --ticket <id>
                cgate hook
                cgate status
                cgate slots <n>
                cgate fan auto|performance|max
                cgate nice off|<0-19>
+               cgate offload status | init [--repo] | never [<reason>] | reset | cleanup [--all]
         dur: 90s, 15m, 1h, 1h30m (bare number = minutes)
         --wait: when busy, wait for the slot and run (default: exit 75 with a ticket)
         nice: run jobs at lower CPU priority (10 recommended, 19 lowest); off = unchanged
+        --on: run in a container on a worker. The worktree is copied there; changes are not copied
+        back. Put redirections outside the quotes. Exit 80 = did not run, 81 = contact lost
+        --local: run on this Mac (default)
         exit code = last command of a pipeline: don't pipe into tail/head; redirect
         (> /tmp/x.log 2>&1) and read the file afterwards
         """
@@ -82,6 +91,7 @@ enum CLI {
                 throw UsageError(description: "nice requires off or 0-19")
             }
             return .nice(n)
+        case "offload": return .offload(try parseOffload(rest))
         case "-h", "--help", "help": return .help
         default: throw UsageError(description: "unknown subcommand '\(sub)'")
         }
@@ -93,10 +103,19 @@ enum CLI {
         }
         var pre = Array(args[..<dd])
         let wait = pre.contains("--wait")
-        pre.removeAll { $0 == "--wait" }
-        let opts = try parseOptions(pre, allowed: ["--max", "--session", "--ticket"])
+        let local = pre.contains("--local")
+        pre.removeAll { $0 == "--wait" || $0 == "--local" }
+        let opts = try parseOptions(pre, allowed: ["--max", "--session", "--ticket", "--on"])
         guard opts.positional.isEmpty else {
             throw UsageError(description: "unexpected argument '\(opts.positional[0])'")
+        }
+        let worker = opts.values["--on"]
+        if let worker {
+            guard !local else { throw UsageError(description: "--on and --local exclude each other") }
+            guard opts.values["--ticket"] == nil else {
+                throw UsageError(description: "--ticket is for slots on this Mac, not for --on")
+            }
+            guard OffloadNames.isSafe(worker) else { throw UsageError(description: "invalid worker name") }
         }
         let cmd = Array(args[(dd + 1)...])
         guard !cmd.isEmpty else { throw UsageError(description: "empty command after --") }
@@ -108,7 +127,25 @@ enum CLI {
             max = d
         }
         return RunOptions(maxRuntime: max, session: opts.values["--session"],
-                          ticket: opts.values["--ticket"], command: cmd, wait: wait)
+                          ticket: opts.values["--ticket"], command: cmd, wait: wait, worker: worker)
+    }
+
+    private static func parseOffload(_ args: [String]) throws -> OffloadAction {
+        let rest = Array(args.dropFirst())
+        func flag(_ name: String) throws -> Bool {
+            guard rest.isEmpty || rest == [name] else {
+                throw UsageError(description: "offload \(args[0]) takes only \(name)")
+            }
+            return !rest.isEmpty
+        }
+        switch args.first {
+        case "status"? where rest.isEmpty: return .status
+        case "reset"? where rest.isEmpty: return .reset
+        case "init"?: return .initialize(repo: try flag("--repo"))
+        case "cleanup"?: return .cleanup(all: try flag("--all"))
+        case "never"?: return .never(reason: rest.isEmpty ? nil : rest.joined(separator: " "))
+        default: throw UsageError(description: "offload requires status|init|never|reset|cleanup")
+        }
     }
 
     private static func parseOptions(_ args: [String], allowed: Set<String>) throws
